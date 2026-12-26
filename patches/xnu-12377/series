@@ -9,6 +9,12 @@ opd2515-ramoops-console.patch
 opd2515-smp-report.patch
 opd2515-source-storage.patch
 opd2515-vm-align-16k-user-va.patch
-opd2515-darwin26-posix-spawnattr.patch
+opd2515-user-pmap-47bit-t0sz.patch
+opd2515-darwin26-4k-dyld-pager-and-abi.patch
+opd2515-ipados27-runtime.patch
 opd2515-dwc3-usbcon.patch
+opd2515-verbose-text-console.patch
+opd2515-early-panic-backtrace.patch
+opd2515-payload-radix-root.patch
+opd2515-memwired-booter-size.patch
 opd2515-arm-crypto-isar0.patch

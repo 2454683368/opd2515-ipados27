@@ -2,3 +2,5 @@
 sm8845-platform-sleep-hook.patch
 sm8845-kernel-stack-shift.patch
 sm8845-mpidr-aff2.patch
+0004-arm-vm-prot-finalize-nested-text.patch
+0007-bootstrap-table-size-12gb.patch
