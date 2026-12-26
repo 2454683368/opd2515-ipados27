@@ -287,11 +287,14 @@ diff --git a/osfmk/vm/vm_dyld_pager.c b/osfmk/vm/vm_dyld_pager.c
  		if (crossing_page) {
  			return KERN_FAILURE;
  		}
-@@ -865,7 +868,7 @@ fixup_page(
+@@ -865,7 +868,10 @@ fixup_page(
  		segEndAddress = segStartAddress + seg->page_count * seg->page_size;
  		if (segStartAddress <= userVA && userVA < segEndAddress) {
  			segInfo = seg;
 -			pageIndex = (uint32_t)(userVA - segStartAddress) / PAGE_SIZE;
++			if (seg->page_size == 0 || seg->page_size != hdr->mwli_page_size) {
++				return KERN_FAILURE;
++			}
 +			pageIndex = (uint32_t)(userVA - segStartAddress) / seg->page_size;
  
  			/* ensure seg->size fits in link_info_size */

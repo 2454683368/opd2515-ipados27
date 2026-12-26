@@ -96,9 +96,9 @@ size_mib = 208
 root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 loader = "firmware"
 title = "OPPO Pad mini (OPD2515) - iPadOS 27"
-# 5.5 GiB bring-up DRAM window at 0x980000000..0xAE0000000; stays strictly below
-# Android's qcom_ramoops persistent console region (0xAFFDC0000..0xAFFFFFFFF).
-dram_size = "0x160000000"
+# Matches dts/opd2515.dts memory@80000000 (2 GiB low-DDR base); DarwinBoot allocates the
+# actual 5.5 GiB high-DDR kernel window via [payload.adt].owned_memory_size = "0x160000000".
+dram_size = "0x80000000"
 panic_screen = true
 timeout = 5
 kernel_args = [

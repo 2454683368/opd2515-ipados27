@@ -80,14 +80,19 @@ static IORegistryEntry *findEventDriver(IORegistryEntry *parent,unsigned depth) 
     it->release();return found;
 }
 static void appendProperty(IORegistryEntry *driver,const char *key,const char *label,size_t &used) {
+    const size_t cap=sizeof(native_hid_input_props);
+    if(used>=cap-1)return;
     OSObject *value=driver->copyProperty(key);
-    int n=snprintf(native_hid_input_props+used,sizeof(native_hid_input_props)-used,"%s:",label);
-    if(n>0)used+=n;
+    int n=snprintf(native_hid_input_props+used,cap-used,"%s:",label);
+    if(n>0) {
+        size_t adv=(size_t)n;
+        used=(adv<cap-1-used)?(used+adv):(cap-1);
+    }
     if(value) {
         OSSerialize *text=OSSerialize::withCapacity(4096);
         if(text && value->serialize(text)) {
             const char *in=text->text();bool tag=false;char name[16];unsigned nameLen=0;
-            for(unsigned i=0;in && in[i] && used<sizeof(native_hid_input_props)-2;++i) {
+            for(unsigned i=0;in && in[i] && used<cap-2;++i) {
                 char c=in[i];
                 if(c=='<'){tag=true;nameLen=0;continue;}
                 if(tag) {
@@ -96,7 +101,8 @@ static void appendProperty(IORegistryEntry *driver,const char *key,const char *l
                         if(!strcmp(name,"/key"))native_hid_input_props[used++]='=';
                         else if(name[0]=='/')native_hid_input_props[used++]=' ';
                         else if(!strcmp(name,"true/")||!strcmp(name,"false/")){
-                            used+=snprintf(native_hid_input_props+used,sizeof(native_hid_input_props)-used,"%s ",name[0]=='t'?"T":"F");
+                            int b=snprintf(native_hid_input_props+used,cap-used,"%s ",name[0]=='t'?"T":"F");
+                            if(b>0){size_t adv=(size_t)b;used=(adv<cap-1-used)?(used+adv):(cap-1);}
                         }
                     } else if(nameLen<sizeof(name)-1)name[nameLen++]=c;
                     continue;
@@ -106,8 +112,8 @@ static void appendProperty(IORegistryEntry *driver,const char *key,const char *l
             }
         }
         OSSafeReleaseNULL(text);OSSafeReleaseNULL(value);
-    } else if(used<sizeof(native_hid_input_props)-6) {memcpy(native_hid_input_props+used,"none ",5);used+=5;}
-    native_hid_input_props[used]=0;
+    } else if(used<cap-6) {memcpy(native_hid_input_props+used,"none ",5);used+=5;}
+    native_hid_input_props[used<cap?used:(cap-1)]=0;
 }
 static bool hasDigitizerPair(IORegistryEntry *driver) {
     // The event driver can replace either property while this thread reads it.

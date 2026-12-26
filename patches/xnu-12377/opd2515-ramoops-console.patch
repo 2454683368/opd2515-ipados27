@@ -80,13 +80,23 @@
  		if (gc_enabled) {
  			gc_hide_cursor(gc_x, gc_y);
  			gc_putchar(c);
-@@ -3000,6 +3068,9 @@
- #if defined(XNU_TARGET_OS_OSX)
- 		vc_enable_progressmeter( FALSE );
- #endif
+@@ -2966,7 +3034,10 @@
+ #if !defined(XNU_TARGET_OS_BRIDGE)
+ 		vc_progress_set( graphics_now, delay );
+ #endif /* !defined(XNU_TARGET_OS_BRIDGE) */
 +#if defined(__arm64__)
 +		opd2515_ramoops_init();
 +#endif
- 		gc_enable( TRUE );
+ 		gc_enable( !graphics_now );
+ 		gc_acquired = TRUE;
+ 		gc_desire_text = FALSE;
  		break;
+@@ -2986,5 +3057,8 @@
+ 	case kPETextScreen:
++#if defined(__arm64__)
++		opd2515_ramoops_init();
++#endif
+ 		if (console_is_serial()) {
+ 			break;
+ 		}
  

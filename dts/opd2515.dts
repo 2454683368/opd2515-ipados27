@@ -13,9 +13,13 @@
     model = "OPPO Pad mini (OPD2515 / OP6548L1)";
     compatible = "oppo,opd2515", "qcom,alor-mtp", "qcom,alor", "qcom,mtp", "qcom,alorp-mtp", "qcom,alorp";
 
-    memory@980000000 {
+    // Low-DDR DRAM span [0x80000000 .. 0x100000000) (2 GiB), keeping ADT dram-base
+    // (gDramBase / pmap_first_pnum = 0x80000) strictly below DarwinBoot's dynamically
+    // allocated high-DDR window (e.g. 0x8C0004000..0xA20004000) so vm_resident.c
+    // pmap_first_pnum indexing never underflows.
+    memory@80000000 {
         device_type = "memory";
-        reg = <0x9 0x80000000 0x1 0x60000000>;
+        reg = <0x0 0x80000000 0x0 0x80000000>;
     };
 
     reserved-memory {

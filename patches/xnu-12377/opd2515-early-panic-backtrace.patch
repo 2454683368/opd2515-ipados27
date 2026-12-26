@@ -1,6 +1,6 @@
-# Print current pid/comm and a 32-frame kernel backtrace in sm8845_usbcon_early_panic()
-# before DebuggerTrapWithState/PE_halt_restart resets the SoC, and include user VA +
-# nested/same-pmap flags in pmap_assert_free() panic string for unambiguous attribution.
+# Emit the minimal panic banner first (safe even before BSD proc0 exists), then optionally
+# append current pid/comm and a 32-frame kernel backtrace while actively pumping the USB-C
+# console during drain; also include VA/nested/same-pmap/pte/pai in pmap_assert_free().
 diff --git a/bsd/dev/sm8845_usbcon.c b/bsd/dev/sm8845_usbcon.c
 --- a/bsd/dev/sm8845_usbcon.c
 +++ b/bsd/dev/sm8845_usbcon.c
@@ -20,18 +20,24 @@ diff --git a/bsd/dev/sm8845_usbcon.c b/bsd/dev/sm8845_usbcon.c
  	if (os_atomic_xchg(&seen, 1, acq_rel) != 0) {
  		return;
  	}
-@@ -2443,13 +2446,59 @@
+@@ -2443,14 +2446,69 @@
  	} else {
  		strlcpy(msg, fmt ? fmt : "(null)", sizeof(msg));
  	}
--	snprintf(line, sizeof(line), "\r\n=== EARLY PANIC caller=0x%lx: %s ===\r\n", caller, msg);
-+	comm[0] = '\0';
-+	proc_selfname(comm, sizeof(comm));
-+	snprintf(line, sizeof(line), "\r\n=== EARLY PANIC caller=0x%lx pid=%d comm=%s: %s ===\r\n",
-+	    caller, proc_selfpid(), comm[0] ? comm : "?", msg);
++	/* Always emit the minimal banner first before touching proc/VM state. */
+ 	snprintf(line, sizeof(line), "\r\n=== EARLY PANIC caller=0x%lx: %s ===\r\n", caller, msg);
  	for (const char *p = line; *p; p++) {
  		console_write_unbuffered(*p);
  	}
++	if (u.state == S_RUN) {
++		comm[0] = '\0';
++		proc_selfname(comm, sizeof(comm));
++		snprintf(line, sizeof(line), "=== EARLY PROC pid=%d comm=%s ===\r\n",
++		    proc_selfpid(), comm[0] ? comm : "?");
++		for (const char *p = line; *p; p++) {
++			console_write_unbuffered(*p);
++		}
++	}
 +	{
 +		uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
 +		for (int chunk = 0; chunk < 2; chunk++) {
@@ -78,19 +84,25 @@ diff --git a/bsd/dev/sm8845_usbcon.c b/bsd/dev/sm8845_usbcon.c
  	if (u.state == S_RUN) {
  		uint64_t t0 = now_us();
 -		while (now_us() - t0 < 150000ULL && ring_pending() > 0) {
+-			__asm__ volatile ("yield" ::: "memory");
 +		while (now_us() - t0 < 300000ULL && ring_pending() > 0) {
- 			__asm__ volatile ("yield" ::: "memory");
++			if (!sm8845_usbcon_panic_poll()) {
++				__asm__ volatile ("yield" ::: "memory");
++			}
  		}
  	}
+ }
 diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
 --- a/osfmk/arm/pmap/pmap.c
 +++ b/osfmk/arm/pmap/pmap.c
-@@ -3054,8 +3054,10 @@
+@@ -2940,9 +2940,11 @@
+ 		pmap_t pmap = ptep_get_pmap(first_ptep);
  		const char *type = (pmap == kernel_pmap) ? "Kernel" : "User";
  
- 		panic("%s: Found at least one mapping to 0x%llx. First PTEP (%p) is a "
--		    "%s CPU mapping (pmap: %p) pte 0x%llx pai %u",
--		    __func__, (uint64_t)pa, first_ptep, type, pmap, (unsigned long long)*first_ptep, pai);
+-		panic("%s: Found at least one mapping to %#llx. First PTEP (%p) is a "
+-		    "%s CPU mapping (pmap: %p)",
+-		    __func__, (uint64_t)pa, first_ptep, type, pmap);
++		panic("%s: Found at least one mapping to %#llx. First PTEP (%p) is a "
 +		    "%s CPU mapping (pmap: %p) va 0x%llx nested %d same %d pte 0x%llx pai %u",
 +		    __func__, (uint64_t)pa, first_ptep, type, pmap,
 +		    (unsigned long long)ptep_get_va(first_ptep), pmap_is_nested(pmap) ? 1 : 0,

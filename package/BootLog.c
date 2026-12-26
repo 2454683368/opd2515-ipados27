@@ -88,8 +88,8 @@ extern volatile uint32_t sheng_idle_sigp_cleared __attribute__((weak_import)), s
   sheng_idle_enter[8] __attribute__((weak_import)), sheng_idle_disallowed[8] __attribute__((weak_import));
 extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
 extern volatile int native_hid_input_results[8] __attribute__((weak_import));
-extern char native_hid_input_registry[2048] __attribute__((weak_import));
-extern char native_hid_input_props[1024] __attribute__((weak_import));
+extern char native_hid_input_registry[256] __attribute__((weak_import));
+extern char native_hid_input_props[256] __attribute__((weak_import));
 extern int native_ufs_log_panic(void) __attribute__((weak_import));
 extern void boot_reset_watchdog_stop(void) __attribute__((weak_import));
 extern unsigned native_ufs_store_gpt_check(void) __attribute__((weak_import));
@@ -1146,7 +1146,7 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
     const char *texts[2] = {native_hid_input_registry, native_hid_input_props};
     const char tags[2] = {'R', 'P'};
     for (unsigned t = 0; t < 2; ++t) {
-      const size_t n = strnlen(texts[t], t ? 1024 : 2048);
+      const size_t n = strnlen(texts[t], 256);
       for (size_t i = 0; i < n && at + 130 < cap; i += 112) {
         char row[124];
         snprintf(row, sizeof row, "H%c%02u %.112s", tags[t], (unsigned)(i / 112), texts[t] + i);

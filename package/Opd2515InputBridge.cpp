@@ -179,15 +179,21 @@ void spmiButtonPollThread(void *, wait_result_t) {
     auto *cmap = reinterpret_cast<volatile uint8_t *>(mapMap->getVirtualAddress());
     auto *obs  = reinterpret_cast<volatile uint8_t *>(obsMap->getVirtualAddress());
     const uint32_t ver = mmioRd32(core, 0x00u);
+    const uint32_t feat = mmioRd32(core, 0x04u);
+    const bool v8 = ((ver >> 28) & 0xfu) >= 8u;
+    uint32_t maxApids = v8 ? (feat & 0x1fffu) : (feat & 0x7ffu);
+    if (maxApids == 0u || maxApids > 4096u) maxApids = 2048u;
     int ponApid = -1, volDnApid = -1;
-    for (uint32_t apid = 0; apid < 2048u; ++apid) {
+    for (uint32_t apid = 0; apid < maxApids; ++apid) {
         const uint32_t entry = mmioRd32(cmap, static_cast<uint64_t>(apid) * 4u);
-        const uint32_t ppid = (entry >> 8) & 0xfffu;
+        if (entry == 0u || entry == 0xffffffffu) continue;
+        const uint32_t ppid = v8 ? (entry & 0xfffu) : ((entry >> 8) & 0xfffu);
         if (ppid == kPonPpid && ponApid < 0) ponApid = static_cast<int>(apid);
         if (ppid == kVolDownPpid && volDnApid < 0) volDnApid = static_cast<int>(apid);
         if (ponApid >= 0 && volDnApid >= 0) break;
     }
-    IOLog("OPD2515-BTN: SPMI ver=0x%08x ponApid=%d volDnApid=%d\n", ver, ponApid, volDnApid);
+    IOLog("OPD2515-BTN: SPMI ver=0x%08x v8=%u maxApids=%u ponApid=%d volDnApid=%d\n",
+          ver, v8 ? 1u : 0u, maxApids, ponApid, volDnApid);
     if (ponApid < 0 && volDnApid < 0) {
         coreMap->release(); mapMap->release(); obsMap->release();
         return;

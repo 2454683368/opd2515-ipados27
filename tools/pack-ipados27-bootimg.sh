@@ -47,6 +47,12 @@ HAS_VROOT=0
 [ -f "$VROOT" ] && HAS_VROOT=1
 HAS_DATA=0
 [ -f "$DATA_SEED" ] && HAS_DATA=1
+if [ "${ALLOW_INCOMPLETE:-0}" != "1" ]; then
+  if [ "$HAS_VROOT" != "1" ] || [ "$HAS_DATA" != "1" ]; then
+    echo "error: full native iPadOS 27 bootimg requires both root-policies.bin (found=$HAS_VROOT) and scratch-data.img (found=$HAS_DATA); set ALLOW_INCOMPLETE=1 to override" >&2
+    exit 1
+  fi
+fi
 
 echo "== 1. Compiling hardware.dtb"
 dtc -I dts -O dtb -i "$SOC/dts" -o "$OUT_DIR/hardware.dtb" "$DEV/dts/opd2515.dts"
