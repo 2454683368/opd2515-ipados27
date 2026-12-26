@@ -1,0 +1,5 @@
+# Local vendored SM8845 Format-2 SoC support (soc/sm8845).
+[[source]]
+name = "sm8845"
+kind = "soc"
+local = "soc/sm8845"

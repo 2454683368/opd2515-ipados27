@@ -1,0 +1,10 @@
+schema_version = 2
+
+[soc]
+name = "sm8845"
+description = "Qualcomm SM8845 / SM8845P (Alor, Snapdragon 8 Gen 5)"
+source_repository = "live-fdt://OPD2515/OP6548L1"
+source_revision = "OPPO/OPD2515/OP6548L1:17/CP2A.260605.016/B.390ad9a-1281655-12dd9f7"
+
+[components]
+include = ["ArmCpu", "ArmDTPlatform"]

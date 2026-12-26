@@ -1,0 +1,4 @@
+# Ordered SM8845 XNU patch series (arm64e / xnu-12377 baseline).
+sm8845-platform-sleep-hook.patch
+sm8845-kernel-stack-shift.patch
+sm8845-mpidr-aff2.patch

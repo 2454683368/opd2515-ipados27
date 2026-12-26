@@ -1,0 +1,29 @@
+version = 1
+
+[boot]
+timeout = 5
+default = "ipados27"
+
+[ui]
+scale = 4
+
+[kits]
+autoload = false
+
+[[driver]]
+path = "Drivers/DarwinBoot.efi"
+connect = false
+
+[[entry]]
+id = "ipados27"
+title = "OPPO Pad Mini (OPD2515) - iPadOS 27.0.1 (arm64e)"
+type = "xnu"
+path = "Payloads/kernel.macho"
+initrd = "Payloads/scratch-data.img"
+args = "-v serial=3 debug=0x14e cpus=8 smp=1 armcpu-self-ipi=1 use_contiguous_hint=0 kt_fixed_zones=120 -no_slto_panic disable-watchdogd=1 lite=1 native-source-storage=1 native-ufs-root=1 data-persist=2 offline-mobile-graphics-load=1 offline-legacy-register=1 offline-legacy-gop=1 offline-legacy-unit-scale=2 offline-legacy-pm=1 offline-legacy-validate=1 offline-legacy-transfer=1 offline-legacy-cpu-present=1 offline-legacy-phase=4 fb-bgra=1 tu-cb=0 offline-key-events=1 aks=1 aks-sls=3"
+
+[[entry]]
+id = "exit"
+title = "Return to firmware"
+type = "action"
+action = "exit"

@@ -1,0 +1,9 @@
+.cache/
+local.toml
+out/
+*.dtb
+*.img
+*.log
+.DS_Store
+__pycache__/
+unixnu.lock

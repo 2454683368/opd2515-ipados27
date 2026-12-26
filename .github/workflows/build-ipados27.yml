@@ -1,0 +1,306 @@
+name: Build OPD2515 iPadOS 27.0.1 (24A446)
+
+# Pioneer cloud CI workflow for OPPO Pad Mini (OPD2515 / OP6548L1, SM8845P).
+# Compiles on GitHub's macos-26 runner:
+#   1. iPadOS 27.0.1 (24A446) DBRDISK1 APFS Data seed (--skip-setup) & UUID binding
+#   2. arm64e MH_FILESET prelinked XNU 12377.121.6 kernel + SM8845P ShengUfs/SourceStorage + GOP/IOMFB
+#   3. BDS-patched UniXNU-bds.efi + DarwinBoot.efi
+#   4. Zero-write fastboot-bootable boot-ipados27.img (Android Boot v0 + 208 MiB FAT32 payload)
+#
+# Zero proprietary Apple/OPPO binaries are stored in Git. Set repository secret
+# UNIXNU_UNIQUE_CHIP_ID (8 hex digits) before running.
+
+on:
+  workflow_dispatch:
+    inputs:
+      data_gib:
+        description: "APFS Data seed size in GiB (64/96/128 for 256 GB OPD2515; 22 for compact triple-boot)"
+        type: choice
+        options: ["64", "96", "128", "22"]
+        default: "64"
+      core_ref:
+        description: "UniXNU/UniXNU commit SHA"
+        type: string
+        default: "46e733132a52b16fb92f12802cfbe244814e6f2b"
+      build_bootimg:
+        description: "Also build UniXNU-bds.efi, DarwinBoot.efi, and boot-ipados27.img"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: opd2515-ipados27-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 240
+    env:
+      UNIXNU_IPSW_JOBS: 16
+      GITHUB_TOKEN: ${{ github.token }}
+      UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+    steps:
+      - name: Select newest Xcode 26 SDK
+        run: |
+          if [ -d /Applications/Xcode_26.6.app/Contents/Developer ]; then
+            XCODE_DIR=/Applications/Xcode_26.6.app/Contents/Developer
+          else
+            XCODE_DIR=$(ls -d /Applications/Xcode_26*.app/Contents/Developer /Applications/Xcode*.app/Contents/Developer 2>/dev/null | sort -V | tail -n 1)
+          fi
+          echo "DEVELOPER_DIR=$XCODE_DIR" >> "$GITHUB_ENV"
+          echo "Selected DEVELOPER_DIR=$XCODE_DIR"
+
+      - name: Check out opd2515-ipados27 device repository
+        uses: actions/checkout@v4
+        with:
+          path: device
+          persist-credentials: false
+
+      - name: Check out UniXNU core
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ inputs.core_ref }}
+          path: UniXNU
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Apply OPD2515 BDS ramdisk & Security2 patch to UniXNU package
+        working-directory: UniXNU
+        run: |
+          git apply --check ../device/patches/unixnu/0001-bds-ramdisk-and-security2-driver-load.patch
+          git apply ../device/patches/unixnu/0001-bds-ramdisk-and-security2-driver-load.patch
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install host build tools
+        run: |
+          brew install dtc llvm lld cmake ninja nasm unifdef mtools blacktop/tap/ipsw
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          python3 --version
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Restore cached UniXNU feeds and XNU build outputs
+        uses: actions/cache@v4
+        with:
+          key: opd2515-ipados27-v1-${{ hashFiles('device/board.toml', 'device/configs/*', 'device/feeds.toml', 'device/patches/**', 'device/soc/**') }}-${{ github.run_id }}
+          restore-keys: |
+            opd2515-ipados27-v1-
+          path: |
+            UniXNU/out/feeds
+            UniXNU/out/ipsw
+            UniXNU/out/opd2515/ipados-27.0.1-24A446/opd2515_ipados27/xnu-inputs.json
+            UniXNU/out/opd2515/ipados-27.0.1-24A446/opd2515_ipados27/tree/.cache/xnu-work
+            UniXNU/out/opd2515/ipados-27.0.1-24A446/opd2515_ipados27/tree/.cache/fakeroot
+            UniXNU/out/opd2515/ipados-27.0.1-24A446/opd2515_ipados27/tree/build/xnu
+
+      - name: Resolve initial configuration and fetch feeds
+        id: resolve
+        working-directory: UniXNU
+        run: |
+          ./unixnu defconfig opd2515_ipados27_defconfig -D ../device --os 27 --local-module soc:sm8845=../device/soc/sm8845
+          ./unixnu fetch -D ../device --os 27 --local-module soc:sm8845=../device/soc/sm8845
+          ./unixnu status --json -D ../device --os 27 --local-module soc:sm8845=../device/soc/sm8845 | tee "$RUNNER_TEMP/status.json"
+
+      - name: Restore cached iPadOS 27 Data seed
+        id: data-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            UniXNU/build/opd2515-data-${{ inputs.data_gib }}g.dbr
+            UniXNU/build/opd2515-data-${{ inputs.data_gib }}g.dbr.json
+          key: opd2515-data-seed-v1-${{ inputs.data_gib }}g-24A446
+
+      - name: Build or verify iPadOS 27.0.1 APFS Data seed (${{ inputs.data_gib }} GiB)
+        id: dataseed
+        working-directory: UniXNU
+        run: |
+          SEED_OUT="build/opd2515-data-${{ inputs.data_gib }}g.dbr"
+          if [ ! -f "$SEED_OUT" ]; then
+            WORK="$RUNNER_TEMP/ipsw-os"
+            mkdir -p "$WORK"
+            IPSW_URL="https://updates.cdn-apple.com/2026FallFCS/6074e110-d48d-40c2-b0e8-b611520941a3/iPad17,1,iPad17,2,iPad17,3,iPad17,4_27.0.1_24A446_Restore.ipsw"
+            echo "== Extracting OS AEA remotely from Apple CDN..."
+            ipsw extract --remote --dmg fs --output "$WORK" "$IPSW_URL"
+            AEA=$(find "$WORK" -name '*.dmg.aea' | head -n 1)
+            echo "== Decrypting AEA: $AEA"
+            ipsw fw aea --output "$WORK" "$AEA"
+            DMG=$(find "$WORK" -name '*.dmg' ! -name '*.aea' | head -n 1)
+            python3 ../device/scripts/build-opd2515-data-seed.py \
+              --unixnu . --os-image "$DMG" \
+              --output "$SEED_OUT" --gib "${{ inputs.data_gib }}" --build 24A446 --skip-setup
+            rm -rf "$WORK"
+          else
+            python3 ../device/scripts/build-opd2515-data-seed.py \
+              --unixnu . --output "$SEED_OUT" --gib "${{ inputs.data_gib }}" --build 24A446 --skip-setup --if-missing
+          fi
+
+      - name: Save Data seed cache
+        if: steps.data-cache.outputs.cache-hit != 'true' && steps.dataseed.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            UniXNU/build/opd2515-data-${{ inputs.data_gib }}g.dbr
+            UniXNU/build/opd2515-data-${{ inputs.data_gib }}g.dbr.json
+          key: opd2515-data-seed-v1-${{ inputs.data_gib }}g-24A446
+
+      - name: Bind Data Volume UUID into defconfig and assemble tree
+        working-directory: UniXNU
+        run: |
+          python3 - "build/opd2515-data-${{ inputs.data_gib }}g.dbr.json" "../device/configs/opd2515_ipados27_defconfig" <<'PY'
+          import json, re, sys
+          from pathlib import Path
+          seed = json.loads(Path(sys.argv[1]).read_text())
+          cfg = Path(sys.argv[2])
+          text = cfg.read_text()
+          line = f'CONFIG_XNU_OWNER_DATA_VOLUME_UUID="{seed["uuid"]}"'
+          if re.search(r'^CONFIG_XNU_OWNER_DATA_VOLUME_UUID=', text, re.M):
+              text = re.sub(r'^CONFIG_XNU_OWNER_DATA_VOLUME_UUID=.*$', line, text, flags=re.M)
+          else:
+              text += '\n' + line + '\n'
+          cfg.write_text(text)
+          print(f'Bound CONFIG_XNU_OWNER_DATA_VOLUME_UUID={seed["uuid"]}')
+          PY
+          ./unixnu defconfig opd2515_ipados27_defconfig -D ../device --os 27 --local-module soc:sm8845=../device/soc/sm8845
+          ./unixnu tree -D ../device --os 27 --local-module soc:sm8845=../device/soc/sm8845
+
+      - name: Fetch IPSW boot inputs and build arm64e iPadOS 27 kernel
+        id: kernel
+        working-directory: UniXNU
+        run: |
+          ./unixnu ipsw info -D ../device --os 27 --local-module soc:sm8845=../device/soc/sm8845
+          ./unixnu ipsw fetch -D ../device --os 27 --local-module soc:sm8845=../device/soc/sm8845
+          if ! ./unixnu build kernel -D ../device --os 27 --local-module soc:sm8845=../device/soc/sm8845; then
+            echo "=== KERNEL / LTO FAILURE LOGS ==="
+            for f in out/opd2515/*/*/tree/build/xnu/fileset-reference/*/lto-build.log out/opd2515/*/*/logs/*.log; do
+              [ -f "$f" ] || continue
+              echo "--- $f (tail 50) ---"
+              tail -n 50 "$f"
+            done
+            exit 1
+          fi
+
+      - name: Build BDS UniXNU.efi and standalone DarwinBoot.efi
+        id: efi
+        if: inputs.build_bootimg
+        working-directory: UniXNU
+        run: |
+          ./unixnu build package -D ../device --os 27 --local-module soc:sm8845=../device/soc/sm8845
+          WORK_DIR="out/opd2515/ipados-27.0.1-24A446/opd2515_ipados27"
+          EDK2_DIR=$(find out/feeds -maxdepth 1 -type d -name 'mu_basecore-*' | head -n 1)
+          echo "Using EDK2_DIR=$EDK2_DIR"
+          UNIXNU_EDK2="$(pwd)/$EDK2_DIR" \
+          CONF_PATH="$(pwd)/$WORK_DIR/package/Build/Conf" \
+          CLANG_BIN="$(pwd)/$WORK_DIR/toolchain/" \
+          JOBS="$(sysctl -n hw.ncpu)" \
+            bash "$WORK_DIR/tree/scripts/build-darwinboot.sh"
+          ls -lh "$WORK_DIR/package/Build/Out/AARCH64-DEBUG/UniXNU.efi" \
+                 "$WORK_DIR/tree/build/DarwinBoot/DEBUG_CLANGPDB/AARCH64/DarwinBoot.efi"
+
+      - name: Pack zero-write fastboot boot-ipados27.img and release kit
+        id: bootimg
+        if: inputs.build_bootimg
+        run: |
+          set -euo pipefail
+          WORK_DIR="$GITHUB_WORKSPACE/UniXNU/out/opd2515/ipados-27.0.1-24A446/opd2515_ipados27"
+          STAGE="$GITHUB_WORKSPACE/stage-out"
+          mkdir -p "$STAGE"
+
+          # Use repository secret UNIXNU_UNIQUE_CHIP_ID; fall back to ephemeral CI-only ID if unset
+          CHIP_ID="${UNIXNU_UNIQUE_CHIP_ID:-}"
+          if ! [[ "$CHIP_ID" =~ ^[0-9a-fA-F]{8}$ ]]; then
+            echo "::warning::UNIXNU_UNIQUE_CHIP_ID secret not set; generating ephemeral CI-only chip ID"
+            CHIP_ID=$(python3 -c 'import secrets; print(secrets.token_hex(4).upper())')
+          fi
+
+          KERNEL_PATH=$(find "$WORK_DIR/kernel" -name 'kernel.macho' | head -n 1)
+          VROOT_PATH="$WORK_DIR/tree/build/sheng-source-storage/root-policies.bin"
+          UNIXNU_EFI="$WORK_DIR/package/Build/Out/AARCH64-DEBUG/UniXNU.efi"
+          DARWINBOOT_EFI="$WORK_DIR/tree/build/DarwinBoot/DEBUG_CLANGPDB/AARCH64/DarwinBoot.efi"
+          DATA_SEED="$GITHUB_WORKSPACE/UniXNU/build/opd2515-data-${{ inputs.data_gib }}g.dbr"
+
+          OUT_DIR="$STAGE" \
+          UNIXNU="$GITHUB_WORKSPACE/UniXNU" \
+          SOC="$GITHUB_WORKSPACE/device/soc/sm8845" \
+          UNIXNU_EFI="$UNIXNU_EFI" \
+          DARWINBOOT_EFI="$DARWINBOOT_EFI" \
+          UNIXNU_VROOT="$VROOT_PATH" \
+          UNIXNU_DATA_SEED="$DATA_SEED" \
+          UNIXNU_IPSW_DIR="$GITHUB_WORKSPACE/UniXNU/out/ipsw/24A446" \
+          UNIXNU_UNIQUE_CHIP_ID="$CHIP_ID" \
+            bash "$GITHUB_WORKSPACE/device/tools/pack-ipados27-bootimg.sh" "$KERNEL_PATH"
+
+          cp "$DATA_SEED" "$STAGE/scratch-data-${{ inputs.data_gib }}g.img"
+          cp "${DATA_SEED}.json" "$STAGE/scratch-data-${{ inputs.data_gib }}g.json"
+          cp "$UNIXNU_EFI" "$STAGE/UniXNU-bds.efi"
+          cp "$DARWINBOOT_EFI" "$STAGE/DarwinBoot.efi"
+          cp "$VROOT_PATH" "$STAGE/root-policies.bin"
+          (cd "$STAGE" && shasum -a 256 boot-ipados27.img kernel-staged.macho kernel.macho.adt kernel.macho.trustcache root-policies.bin UniXNU-bds.efi DarwinBoot.efi scratch-data-${{ inputs.data_gib }}g.img > SHA256SUMS.txt)
+          cat "$STAGE/SHA256SUMS.txt"
+
+      - name: Upload OPD2515 iPadOS 27 bootable artifacts
+        if: steps.bootimg.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: opd2515-ipados27-${{ inputs.data_gib }}g-bootimg
+          path: |
+            stage-out/boot-ipados27.img
+            stage-out/kernel-staged.macho
+            stage-out/kernel.macho.adt
+            stage-out/kernel.macho.trustcache
+            stage-out/root-policies.bin
+            stage-out/UniXNU-bds.efi
+            stage-out/DarwinBoot.efi
+            stage-out/unixnu.toml
+            stage-out/scratch-data-${{ inputs.data_gib }}g.img
+            stage-out/scratch-data-${{ inputs.data_gib }}g.json
+            stage-out/SHA256SUMS.txt
+          retention-days: 7
+
+      - name: Upload kernel & build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: opd2515-ipados27-logs
+          path: |
+            ${{ runner.temp }}/status.json
+            UniXNU/out/opd2515/*/*/logs/*.log
+            UniXNU/out/opd2515/*/*/kernel/*.json
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Clean Apple inputs
+        if: always()
+        run: rm -rf UniXNU/out/ipsw
+
+      - name: Build Summary
+        if: always()
+        run: |
+          {
+            echo "## OPPO Pad Mini (OPD2515, SM8845P) — iPadOS 27.0.1 (24A446, arm64e)"
+            echo
+            echo "| Step | Outcome |"
+            echo "| --- | --- |"
+            echo "| resolve & fetch | ${{ steps.resolve.outcome }} |"
+            echo "| APFS Data seed (${{ inputs.data_gib }} GiB) | ${{ steps.dataseed.outcome }} |"
+            echo "| XNU kernel + prelink | ${{ steps.kernel.outcome }} |"
+            echo "| BDS UniXNU.efi + DarwinBoot.efi | ${{ steps.efi.outcome }} |"
+            echo "| boot-ipados27.img pack | ${{ steps.bootimg.outcome }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
