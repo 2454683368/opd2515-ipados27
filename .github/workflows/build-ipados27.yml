@@ -25,7 +25,7 @@ on:
       runner:
         description: "GitHub Actions macOS runner image"
         type: choice
-        options: ["macos-15", "macos-26"]
+        options: ["macos-15", "macos-15-intel", "macos-26"]
         default: "macos-15"
       build_bootimg:
         description: "Also build UniXNU-bds.efi, DarwinBoot.efi, and boot-ipados27.img"
