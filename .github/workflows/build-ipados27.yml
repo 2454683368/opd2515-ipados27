@@ -17,7 +17,7 @@ on:
         description: "APFS Data seed size in GiB (64/96/128 for 256 GB OPD2515; 22 for compact triple-boot)"
         type: choice
         options: ["64", "96", "128", "22"]
-        default: "64"
+        default: "96"
       core_ref:
         description: "UniXNU/UniXNU commit SHA"
         type: string
@@ -82,11 +82,15 @@ jobs:
           submodules: recursive
           persist-credentials: false
 
-      - name: Apply OPD2515 BDS ramdisk & Security2 patch to UniXNU package
+      - name: Apply OPD2515 UniXNU patches
         working-directory: UniXNU
         run: |
-          git apply --check ../device/patches/unixnu/0001-bds-ramdisk-and-security2-driver-load.patch
-          git apply ../device/patches/unixnu/0001-bds-ramdisk-and-security2-driver-load.patch
+          shopt -s nullglob
+          for p in ../device/patches/unixnu/*.patch; do
+            echo "Applying $(basename "$p")"
+            git apply --check "$p"
+            git apply "$p"
+          done
 
       - uses: actions/setup-python@v5
         with:

@@ -35,11 +35,12 @@ include = [
 ]
 
 [userdata]
-# Dedicated Triple-Boot iPadOS partition p18 (`unixnu_ipados`) on 256 GiB Samsung UFS 4.0 LUN 0:
-#   4096-byte logical/hw sectors: LBA 51,302,912 .. 61,853,439 (43,214,962,688 B = 40.25 GiB).
-#   Our adapted ShengUfs RootLayout.h is strictly locked to GPT name "unixnu_ipados".
-first_lba = 51302912
-last_lba = 61853439
+# Dedicated UniXNU partition p16 (`unixnu`) on 256 GiB UFS 4.0 LUN 0:
+#   4096-byte logical/hw sectors: LBA 30,920,448 .. 61,722,367 (126,164,664,320 B = 117.50 GiB).
+#   Our adapted ShengUfs RootLayout.h prefers GPT name "unixnu_ipados" (if present) and falls back
+#   to "unixnu", while strictly refusing to touch Android's "userdata".
+first_lba = 30920448
+last_lba = 61722367
 lba_bytes = 4096
 
 [kernel]
