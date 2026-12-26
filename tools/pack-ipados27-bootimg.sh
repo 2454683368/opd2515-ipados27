@@ -28,7 +28,7 @@ if [ -z "$SEED" ]; then
   exit 1
 fi
 
-DEFAULT_ARGS="-v serial=3 debug=0x14e cpus=8 smp=1 armcpu-self-ipi=1 use_contiguous_hint=0 kt_fixed_zones=120 -no_slto_panic disable-watchdogd=1 lite=1 native-source-storage=1 native-ufs-root=1 native-ufs-diagnostics=1 data-persist=2 offline-mobile-graphics-load=1 offline-legacy-register=1 offline-legacy-gop=1 offline-legacy-unit-scale=2 offline-legacy-pm=1 offline-legacy-validate=1 offline-legacy-transfer=1 offline-legacy-cpu-present=1 offline-legacy-phase=4 fb-bgra=1 tu-cb=0 offline-key-events=1 aks=1 aks-sls=3"
+DEFAULT_ARGS="-v serial=3 debug=0x14e cpus=8 smp=1 armcpu-self-ipi=1 use_contiguous_hint=0 kt_fixed_zones=120 -no_slto_panic disable-watchdogd=1 lite=1 native-source-storage=1 native-ufs-root=1 native-ufs-diagnostics=1 data-persist=2 offline-mobile-graphics-load=1 offline-legacy-register=1 offline-legacy-gop=1 offline-legacy-unit-scale=2 offline-legacy-pm=1 offline-legacy-validate=1 offline-legacy-transfer=1 offline-legacy-cpu-present=1 offline-legacy-phase=4 fb-bgra=1 tu-cb=0 offline-key-events=1 aks=1 aks-sls=3 usbcon=2 offline-hid-input=1 offline-hid-home=1 touchprobe=2 touchspi=20 touch-hid=1 buttons=1"
 KERNEL_ARGS=${UNIXNU_KERNEL_ARGS:-"$DEFAULT_ARGS"}
 
 if [ "${#KERNEL_ARGS}" -ge 1020 ]; then

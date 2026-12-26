@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
@@ -257,13 +258,17 @@ late = OUT / 'NativeLegacyDisplay.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_NativeLegacyDisplay.cpp', obj, late])
 
 r = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json').read_text().strip().rstrip(','))
+r_c = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/startup.o.json').read_text().strip().rstrip(','))
 
 
-def compile_cpp(src, dst, extra=()):
+def compile_cpp(src, dst, extra=(), prepend=()):
     cmd, args, i = [], r['arguments'], 0
     while i < len(args):
         value = args[i]
-        if value == r['file']:
+        if i == 0:
+            cmd.append(value)
+            cmd.extend(prepend)
+        elif value == r['file']:
             cmd.append(str(src))
         elif value == '-o':
             cmd += ['-o', str(dst)]
@@ -278,6 +283,29 @@ def compile_cpp(src, dst, extra=()):
     cmd += ['-Wall', '-Wextra', '-Werror', '-Wno-unknown-warning-option', '-Wno-unused-parameter', '-Wno-unnecessary-virtual-specifier', '-Wno-c99-designator',
             '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion', '-I', str(ROOT / '.cache/xnu-work/osfmk'), *extra]
     run(cmd, cwd=r['directory'])
+
+
+def compile_c(src, dst, extra=()):
+    cmd, args, i = [], r_c['arguments'], 0
+    while i < len(args):
+        value = args[i]
+        if value == r_c['file']:
+            cmd.append(str(src))
+        elif value == '-o':
+            cmd += ['-o', str(dst)]
+            i += 1
+        elif value in ('-MF', '-MT', '-MQ', '-MJ'):
+            i += 1
+        elif value in ('-MD', '-MMD', '-MP'):
+            pass
+        elif value == '-Xclang' and args[i + 1].startswith('-W'):
+            i += 1
+        elif not value.startswith('-W'):
+            cmd.append(value)
+        i += 1
+    cmd += ['-Wall', '-Wextra', '-Werror', '-Wno-unknown-warning-option', '-Wno-unused-parameter',
+            '-I', str(ROOT / '.cache/xnu-work/osfmk'), *extra]
+    run(cmd, cwd=r_c['directory'])
 
 
 KITS = ROOT / 'kits/opd2515'
@@ -363,11 +391,119 @@ gop_late = gop / 'NativeGOPPresenter.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_NativeGOPPresenter.cpp',
      gop / 'NativeGOPPresenter.o', gop_late])
 
+# Wave 2: iPadOS 27 NativeHidInput (10-finger touch + 1680x2520 edge gestures + consumer buttons)
+#         + Goodix GT9966 SPI HBP (Opd2515TouchProbe + QcomGeniSpi) + SPMI buttons bridge.
+input_objects = []
+hid_src = KITS / 'NativeHidInput.cpp'
+hid_abi_path = Path(__file__).resolve().with_name(f'hid-device-{BUILD}.json')
+if hid_src.is_file() and hid_abi_path.is_file():
+    hid_ref = ROOT / 'refer/IOHIDFamily'
+    hid_inc = OUT / 'hid-headers/include'
+    for src_dir, rel in ((hid_ref / 'IOHIDFamily', 'IOKit/hid'),
+                         (hid_ref / 'IOHIDSystem/IOKit/hidsystem', 'IOKit/hidsystem')):
+        dst_dir = hid_inc / rel
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        for p in sorted(src_dir.glob('*.h')):
+            shutil.copyfile(p, dst_dir / p.name)
+    sdk_path = Path(run(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip())
+    sdk_kernel = sdk_path / 'System/Library/Frameworks/Kernel.framework/Versions/A/Headers'
+    hid_obj = OUT / 'NativeHidInput.o'
+    compile_cpp(hid_src, hid_obj,
+                extra=('-DNATIVE_HID_SOURCE_API=1', '-mgeneral-regs-only'),
+                prepend=('-I', str(hid_inc), '-idirafter', str(sdk_kernel)))
+
+    hid_abi = json.loads(hid_abi_path.read_text())
+    hid_slots = [(int(t, 16), int(d, 16)) for t, d in hid_abi['slots']]
+    hid_pure = {i for i, (t, _) in enumerate(hid_slots) if t == PURE_TARGET}
+
+    def object_symbols(data):
+        commands = macho(data)['commands']
+        st = next(p for c, p, _ in commands if c == 2)
+        sy, count, strings, _ = struct.unpack_from('<4I', data, st + 8)
+        found = []
+        for i in range(count):
+            ix, kind, _, _, va = struct.unpack_from('<IBBHQ', data, sy + i * 16)
+            found.append((data[strings + ix:data.index(b'\0', strings + ix)].decode(), va, kind))
+        return found
+
+    def object_vtable(data, found, name, count):
+        va = next(v for n, v, _ in found if n == name)
+        entries = {}
+        for segment in macho(data)['segments']:
+            for sec in segment['sections']:
+                if sec['va'] <= va < sec['va'] + sec['size']:
+                    ro, rc = struct.unpack_from('<2I', data, sec['command_offset'] + 56)
+                    for i in range(rc):
+                        offset, bits = struct.unpack_from('<2I', data, ro + i * 8)
+                        if bits >> 27 & 1 and bits >> 25 & 3 == 3 and bits >> 28 == 11:
+                            entries[sec['va'] + offset] = (
+                                found[bits & 0xffffff][0],
+                                struct.unpack_from('<Q', data, sec['fileoff'] + offset)[0],
+                            )
+        return [entries.get(va + 16 + i * 8) for i in range(count)]
+
+    hid_bindings = {n: int(v, 16) + slide for n, v in hid_abi['bindings'].items()}
+    by_diversity = {}
+    for i, (_, d) in enumerate(hid_slots):
+        by_diversity.setdefault(d, []).append(i)
+    slot_of = {}
+    hid_raw = hid_obj.read_bytes()
+    hid_found = object_symbols(hid_raw)
+    vtables = [n for n, _, k in hid_found if n.startswith('__ZTV') and k != 1 and '9MetaClassE' not in n]
+    for vt_name in vtables:
+        for i, entry in enumerate(object_vtable(hid_raw, hid_found, vt_name, len(hid_slots))):
+            if entry and '11IOHIDDevice' in entry[0]:
+                require(slot_of.setdefault(entry[0], i) == i, f'{entry[0]}: one slot in every owned vtable')
+    for name in sorted({n for n, _, k in hid_found if k == 1 and ('11IOHIDDevice' in n)} - set(hid_bindings)):
+        if name in slot_of:
+            slot = slot_of[name]
+        else:
+            matches = by_diversity.get(discriminator(name[1:]), [])
+            require(len(matches) == 1, f'{name}: one original IOHIDDevice slot with its discriminator')
+            slot = matches[0]
+        require(slot not in hid_pure, f'{name}: not an abstract original slot')
+        hid_bindings[name] = hid_slots[slot][0] + slide
+    for vt_name in vtables:
+        entries = object_vtable(hid_raw, hid_found, vt_name, len(hid_slots))
+        require(all(entries), f'{vt_name}: at least the {len(hid_slots)} IOHIDDevice entries')
+        for i, (name, word) in enumerate(entries):
+            require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == hid_slots[i][1],
+                    f'{vt_name} slot {i} ({name}) signed with the original diversity {hid_slots[i][1]:#x}')
+            if '11IOHIDDevice' in name:
+                require(hid_bindings.get(name) == hid_slots[i][0] + slide, f'{vt_name} slot {i} ({name}) is the original entry')
+    hid_data = {'__ZN11IOHIDDevice10gMetaClassE', '__ZTV11IOHIDDevice'}
+    hid_text, hid_addresses = '.text\n.p2align 2\n', ''
+    for name, va in sorted(hid_bindings.items()):
+        if name in hid_data:
+            hid_addresses += f'.globl {name}\n.set {name}, {va:#x}\n'
+        else:
+            hid_addresses += f'.globl {name}.original\n.set {name}.original, {va:#x}\n'
+            hid_text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
+    (OUT / 'hid-bindings.S').write_text(hid_text)
+    (OUT / 'hid-addresses.S').write_text(hid_addresses)
+    for stem in ('hid-bindings', 'hid-addresses'):
+        run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', str(sdk_path), '-c', OUT / (stem + '.S'), '-o', OUT / (stem + '.o')])
+    hid_late = OUT / 'NativeHidInput.late.o'
+    run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_NativeHidInput.cpp',
+         hid_obj, hid_late])
+    compile_cpp(KITS / 'HidInputProbe.cpp', OUT / 'HidInputProbe.o', extra=('-mgeneral-regs-only',))
+    compile_c(ROOT / 'drivers/QcomGeniSpi/GeniSpi.c', OUT / 'GeniSpi.o',
+              extra=('-I', str(ROOT / 'drivers/QcomGeniSpi'), '-mgeneral-regs-only'))
+    compile_cpp(KITS / 'Opd2515TouchProbe.cpp', OUT / 'Opd2515TouchProbe.o',
+                extra=('-I', str(KITS), '-I', str(ROOT / 'drivers/QcomGeniSpi'), '-mgeneral-regs-only'))
+    compile_cpp(KITS / 'Opd2515InputBridge.cpp', OUT / 'Opd2515InputBridge.o',
+                extra=('-I', str(KITS), '-mgeneral-regs-only'))
+    input_objects = [
+        hid_late, OUT / 'hid-bindings.o', OUT / 'hid-addresses.o', OUT / 'HidInputProbe.o',
+        OUT / 'GeniSpi.o', OUT / 'Opd2515TouchProbe.o', OUT / 'Opd2515InputBridge.o',
+    ]
+    print(f'HID (OPD2515 iPadOS 27): {len(hid_bindings)} IOHIDDevice bindings, vtables {vtables} verified + GT9966 SPI + SPMI buttons')
+
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
 run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'original-addresses.o',
      OUT / 'LegacyDisplayProbe.o', OUT / 'LegacyDisplaySupport27.o', gop_late,
-     OUT / 'KeyStoreProbe.o', keyevents_late])
+     OUT / 'KeyStoreProbe.o', keyevents_late, *input_objects])
 
 sources = [
     ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp',
