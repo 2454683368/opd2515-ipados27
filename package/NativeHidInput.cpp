@@ -292,12 +292,12 @@ class NativeHidInput : public IOHIDDevice {
         __asm__ volatile("dmb ish":::"memory");
         if(native_touch_seq!=before)return;      // torn read: retry on the next tick
         self->lastSeq=before;
-        // Sizes follow the NT36532 coordinate range on liuqin (1800 x 2880 panel, x10 sub-pixel scale -> 18000 x 28800).
+        // Opd2515InputBridge normalizes Goodix GT9966 (1680 x 2520) into 0..32767 on both axes.
         unsigned char report[1+TOUCH_FINGERS*6+1]={3};
         unsigned slot=0;
         int nextIds[TOUCH_FINGERS],nextX[TOUCH_FINGERS],nextY[TOUCH_FINGERS];
         for(unsigned i=0;i<count && slot<TOUCH_FINGERS;++i,++slot) {
-            unsigned x=transformCoordinate(xs[i],18000),y=transformCoordinate(ys[i],28800);
+            unsigned x=transformCoordinate(xs[i],32768),y=transformCoordinate(ys[i],32768);
             unsigned char *f=report+1+slot*6;
             f[0]=3;f[1]=(unsigned char)(ids[i]&0xff);f[2]=(unsigned char)x;f[3]=(unsigned char)(x>>8);f[4]=(unsigned char)y;f[5]=(unsigned char)(y>>8);   // tip, valid
             nextIds[slot]=ids[i];nextX[slot]=(int)x;nextY[slot]=(int)y;
