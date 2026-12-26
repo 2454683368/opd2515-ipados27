@@ -4,7 +4,7 @@
 diff --git a/bsd/dev/sm8845_usbcon.c b/bsd/dev/sm8845_usbcon.c
 --- a/bsd/dev/sm8845_usbcon.c
 +++ b/bsd/dev/sm8845_usbcon.c
-@@ -2395,12 +2395,15 @@
+@@ -2422,12 +2422,15 @@
  
  extern int disableConsoleOutput;
  extern void console_write_unbuffered(char c);
@@ -20,7 +20,7 @@ diff --git a/bsd/dev/sm8845_usbcon.c b/bsd/dev/sm8845_usbcon.c
  	if (os_atomic_xchg(&seen, 1, acq_rel) != 0) {
  		return;
  	}
-@@ -2416,13 +2419,59 @@
+@@ -2443,13 +2446,59 @@
  	} else {
  		strlcpy(msg, fmt ? fmt : "(null)", sizeof(msg));
  	}

@@ -2491,7 +2491,7 @@ diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
 index 7784e72..3395d7a 100644
 --- a/osfmk/console/serial_console.c
 +++ b/osfmk/console/serial_console.c
-@@ -259,6 +259,8 @@ _cnputc(char c, bool poll)
+@@ -259,7 +259,9 @@ _cnputc(char c, bool poll)
  	if (c == '\n') {
  		_cnputc('\r', poll);
  	}

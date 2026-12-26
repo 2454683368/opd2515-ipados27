@@ -12,7 +12,7 @@
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -8495,34 +8495,28 @@ native_gestalt_cache_drop(proc_t p, user_addr_t scratch)
+@@ -8495,34 +8495,27 @@ native_gestalt_cache_drop(proc_t p, user_addr_t scratch)
  }
  /* LaunchServices' database of this Data store was built while /System/Cryptexes/OS led nowhere, so it never registered what lies behind
   * it (WebKit's extensions among them) and lsd does not register system content again on a later boot of the same OS build. Its files
@@ -78,7 +78,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  			}
  			at += entry->d_reclen;
  		}
-@@ -8552,22 +8547,56 @@ native_ls_store_drop(proc_t p, user_addr_t scratch)
+@@ -8552,22 +8547,55 @@ native_ls_store_drop(proc_t p, user_addr_t scratch)
  		kfree_data(buffer, 4096);
  	}
  	vnode_put(vp);
@@ -177,7 +177,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	native_owner_data_stage = 2;
  	error = mount(p, &request, &result);
  	if (error) goto done;
-@@ -9135,6 +9180,12 @@ load_init_program(proc_t p)
+@@ -9135,6 +9180,11 @@ load_init_program(proc_t p)
  #if defined(XNU_OWNER_DATA_MOUNT) && XNU_OWNER_DATA_MOUNT
  	int data_error = native_owner_data_prepare(p, (user_addr_t)scratch_addr);
  	if (data_error) panic("offline scratch Data mount failed: %d", data_error);
@@ -200,7 +200,7 @@ diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
  #include <sys/kdebug.h>
  #include <vfs/vfs_disk_conditioner.h>
  
-@@ -3738,6 +3739,57 @@ VNOP_CREATE(vnode_t dvp, vnode_t * vpp, struct componentname * cnp, struct vnode
+@@ -3738,6 +3739,56 @@ VNOP_CREATE(vnode_t dvp, vnode_t * vpp, struct componentname * cnp, struct vnode
  	return _err;
  }
  
@@ -283,7 +283,7 @@ diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
 diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
 --- a/iokit/Kernel/IOUserClient.cpp
 +++ b/iokit/Kernel/IOUserClient.cpp
-@@ -4391,6 +4391,10 @@ native_sandbox_grant(IOService * service)
+@@ -4391,6 +4391,9 @@ native_sandbox_grant(IOService * service)
  	if (!list) {
  		return false;
  	}
@@ -360,15 +360,6 @@ diff --git a/osfmk/arm/cpu_common.c b/osfmk/arm/cpu_common.c
  			if ((current_signals & SIGPdisabled) == SIGPdisabled) {
  				if (current_proc == target_proc) {
  					panic("cpu_signal of self while signals are disabled");
-@@ -942,7 +960,7 @@ cpu_signal_set_enabled(bool enabled)
- {
- 	if (enabled) {
- 		assert((getCpuDatap()->cpu_signal & SIGPdisabled) == 0);
--	} else {
-+	} else if (os_atomic_load(&sheng_sigp_recovered, relaxed) == 0) {
- 		assert3u(getCpuDatap()->cpu_signal, ==, SIGPdisabled);
- 	}
- }
 diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
 --- a/osfmk/arm64/cpu.c
 +++ b/osfmk/arm64/cpu.c
@@ -407,7 +398,7 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
  #endif /* !XNU_MONITOR */
  	cpu_data_ptr->halt_status = CPU_NOT_HALTED;
  #if __ARM_KERNEL_PROTECT__
-@@ -934,6 +944,17 @@ cpu_start(int cpu)
+@@ -934,6 +944,15 @@ cpu_start(int cpu)
  
  		flush_dcache((vm_offset_t)&CpuDataEntries[cpu], sizeof(cpu_data_entry_t), FALSE);
  		flush_dcache((vm_offset_t)cpu_data_ptr, sizeof(cpu_data_t), FALSE);
@@ -423,6 +414,35 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
  #if CONFIG_SPTM
  		/**
  		 * On SPTM devices, CTRR is configured entirely by the SPTM. Due to this, this logic
+diff --git a/osfmk/device/iokit_rpc.c b/osfmk/device/iokit_rpc.c
+--- a/osfmk/device/iokit_rpc.c
++++ b/osfmk/device/iokit_rpc.c
+@@ -125,6 +125,25 @@ iokit_lookup_connect_port(ipc_port_t port)
+ 	return iokit_lookup_io_object(port, IKOT_IOKIT_CONNECT);
+ }
+ 
++/* io_connect_map_memory_into_task (2863) and io_connect_unmap_memory_from_task (2864) on the native GPU driver's user client:
++ * allowed past the sandbox's kobject filter (ipc_kobject_server_internal). Any other routine or object: false. */
++extern boolean_t native_adreno_connect_granted(io_object_t obj);
++boolean_t native_kobj_map_grant(ipc_port_t port, mach_msg_id_t msgh_id);
++boolean_t
++native_kobj_map_grant(ipc_port_t port, mach_msg_id_t msgh_id)
++{
++	if ((msgh_id != 2863 && msgh_id != 2864) || !IP_VALID(port) || ip_type(port) != IKOT_IOKIT_CONNECT) {
++		return FALSE;
++	}
++	io_object_t obj = iokit_lookup_connect_port(port);
++	if (!obj) {
++		return FALSE;
++	}
++	boolean_t granted = native_adreno_connect_granted(obj);
++	iokit_remove_connect_reference(obj);
++	return granted;
++}
++
+ MIGEXTERN io_object_t
+ iokit_lookup_ident_port(ipc_port_t port)
+ {
 diff --git a/osfmk/kern/ipc_kobject.c b/osfmk/kern/ipc_kobject.c
 --- a/osfmk/kern/ipc_kobject.c
 +++ b/osfmk/kern/ipc_kobject.c
@@ -509,7 +529,7 @@ diff --git a/pexpert/pexpert/arm64/BCM2837.h b/pexpert/pexpert/arm64/BCM2837.h
 diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
 --- a/osfmk/arm/pmap/pmap.c
 +++ b/osfmk/arm/pmap/pmap.c
-@@ -2360,6 +2360,10 @@ pmap_bootstrap(
+@@ -2360,6 +2360,9 @@ pmap_bootstrap(
  
  	pmap_max_asids = pmap_compute_max_asids();
  #if HAS_16BIT_ASID
