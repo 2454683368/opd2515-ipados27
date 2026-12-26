@@ -27,8 +27,8 @@ volatile uint64_t native_hid_input_object;
 volatile uint32_t native_hid_input_events[8];
 volatile int native_hid_input_results[8]={-1,-1,-1,-1,-1,-1,-1,-1};
 volatile uint32_t native_hid_input_command;
-char native_hid_input_registry[2048];
-char native_hid_input_props[1024];
+char native_hid_input_registry[256];
+char native_hid_input_props[256];
 extern volatile uint32_t native_legacy_transfer_calls;
 // Optional unattended Home presses for hardware, which has no external harness writing the mailbox:
 // offline-hid-auto-home=<seconds after the second presented frame>, offline-hid-auto-home-count (default 1)

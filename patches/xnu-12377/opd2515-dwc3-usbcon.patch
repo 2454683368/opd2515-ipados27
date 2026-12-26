@@ -180,7 +180,7 @@ index 0000000..1111111
 +static uint64_t ecm_tx_ok, ecm_tx_drop, ecm_tx_bytes;
 +static uint64_t ecm_rx_ok, ecm_rx_drop, ecm_rx_bytes;
 +
-+#define EARLY_RING_BYTES (64u * 1024u)
++#define EARLY_RING_BYTES (4u * 1024u)
 +#define RUN_RING_BYTES   (512u * 1024u)
 +
 +enum { S_OFF = 0, S_UP, S_RUN, S_FAIL, S_HOST };
