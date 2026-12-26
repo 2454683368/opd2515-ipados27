@@ -405,8 +405,10 @@ if hid_src.is_file() and hid_abi_path.is_file():
         dst_dir.mkdir(parents=True, exist_ok=True)
         for p in sorted(src_dir.glob('*.h')):
             shutil.copyfile(p, dst_dir / p.name)
+    macos_sdk = Path(run(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True).strip())
+    shutil.copyfile(macos_sdk / 'usr/include/TargetConditionals.h', hid_inc / 'TargetConditionals.h')
+    sdk_kernel = macos_sdk / 'System/Library/Frameworks/Kernel.framework/Versions/A/Headers'
     sdk_path = Path(run(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip())
-    sdk_kernel = sdk_path / 'System/Library/Frameworks/Kernel.framework/Versions/A/Headers'
     hid_obj = OUT / 'NativeHidInput.o'
     compile_cpp(hid_src, hid_obj,
                 extra=('-DNATIVE_HID_SOURCE_API=1', '-mgeneral-regs-only'),
