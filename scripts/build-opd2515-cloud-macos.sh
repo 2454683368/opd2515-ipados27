@@ -57,6 +57,16 @@ rustup toolchain install 1.98.0 --profile minimal --component rust-src
 cargo +1.98.0 --version
 
 cd "$WORK_ROOT"
+# Isolate UniXNU public GitHub clones/submodules from any cloud VM global insteadOf rewrites.
+CLEAN_GITCONFIG="$WORK_ROOT/.gitconfig-public"
+cat > "$CLEAN_GITCONFIG" <<'EOF'
+[user]
+	name = opd2515-build
+	email = opd2515-build@local
+[safe]
+	directory = *
+EOF
+export GIT_CONFIG_GLOBAL="$CLEAN_GITCONFIG"
 repo=https://github.com/GuangYiDing/UniXNU.git
 if [[ ! -d UniXNU/.git ]]; then
     git clone --no-checkout --depth 1 "$repo" UniXNU

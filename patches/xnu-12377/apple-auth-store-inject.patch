@@ -197,8 +197,8 @@ index f06229c..b9698e1 100644
 +				bool already_present = false;
 +				for (const char *cur = imgp->ip_endargv; cur < imgp->ip_strendp;) {
 +					size_t slen = strlen(cur);
-+					if (strncmp(cur, prefix, key_len) == 0 &&
-+					    strstr(cur + key_len, lib) != NULL) {
++					if (slen >= key_len && strncmp(cur, prefix, key_len) == 0 &&
++					    strnstr(cur + key_len, lib, slen - key_len) != NULL) {
 +						already_present = true;
 +						break;
 +					}
