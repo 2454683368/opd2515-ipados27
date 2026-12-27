@@ -28,6 +28,8 @@ extern "C" bool native_hid_input_requested(void);
 extern "C" void native_touch_set_sink(void (*)(void *), void *) __attribute__((weak_import));
 // Optional hardware buttons fed by the board button driver: a mask of report 2 bits, sent on every change.
 extern "C" void native_buttons_set_sink(void (*)(void *, uint32_t), void *) __attribute__((weak_import));
+// Optional 3-axis accelerometer + tilt orientation fed by board IMU (Opd2515Sensors via Opd2515InputBridge).
+extern "C" void native_accel_set_sink(void (*)(void *, int16_t, int16_t, int16_t, int32_t), void *) __attribute__((weak_import));
 // Optional touch digitizer fed by the board touch probe (kits/sheng/TouchProbe.cpp): finger set published with a seqlock.
 extern "C" {
 extern volatile uint32_t native_touch_seq, native_touch_count, native_touch_hid_reports;
@@ -61,6 +63,17 @@ static const unsigned char touchDescriptor[]={
     FINGER_DESC FINGER_DESC FINGER_DESC FINGER_DESC FINGER_DESC
     FINGER_DESC FINGER_DESC FINGER_DESC FINGER_DESC FINGER_DESC
     0x09,0x54,0x75,0x08,0x95,0x01,0x15,0x00,0x26,0xff,0x00,0x81,0x02,0xc0
+};
+// Report 4: USB-IF Sensor Page (0x20) 3D Accelerometer (0x73), X/Y/Z (0x0453..0x0455) in milli-g (Unit Exponent -3).
+// Report 5: USB-IF Sensor Page (0x20) Device Orientation (0x8A), Tilt X/Y/Z (0x047F..0x0481) in 0.01 deg (Unit Exponent -2).
+// Parsed natively by IOHIDEventDriver::parseAccelElement + parseDeviceOrientationElement on iPadOS 27 (IOHIDFamily-2238.120.5).
+static const unsigned char sensorDescriptor[]={
+    0x05,0x20,0x09,0x73,0xa1,0x01,0x85,0x04,
+    0x0a,0x53,0x04,0x0a,0x54,0x04,0x0a,0x55,0x04,
+    0x16,0x00,0x80,0x26,0xff,0x7f,0x55,0x0d,0x75,0x10,0x95,0x03,0x81,0x02,0xc0,
+    0x05,0x20,0x09,0x8a,0xa1,0x01,0x85,0x05,
+    0x0a,0x7f,0x04,0x0a,0x80,0x04,0x0a,0x81,0x04,
+    0x16,0xb0,0xb9,0x26,0x50,0x46,0x55,0x0e,0x75,0x10,0x95,0x03,0x81,0x02,0xc0
 };
 #define TOUCH_FINGERS 10
 // Edge contacts (int-163). A contact that starts within ~3 mm of a panel edge carries kIOHIDDigitizerEventFromEdgeTip (0x800) in its
@@ -348,6 +361,53 @@ class NativeHidInput : public IOHIDDevice {
         native_hid_input_observed(4,result);
         return kIOReturnSuccess;
     }
+    struct SensorSample { int16_t gx, gy, gz; int32_t orient; };
+    static void sensorNotify(void *context,int16_t gx,int16_t gy,int16_t gz,int32_t orient) {
+        NativeHidInput *self=static_cast<NativeHidInput *>(context);
+        if(!self || !self->inputLoop)return;
+        SensorSample s={gx,gy,gz,orient};
+        self->inputLoop->runAction(&NativeHidInput::sensorAction,self,&s);
+    }
+    static IOReturn sensorAction(OSObject *owner,void *arg,void *,void *,void *) {
+        NativeHidInput *self=OSDynamicCast(NativeHidInput,owner);
+        const SensorSample *s=static_cast<const SensorSample *>(arg);
+        if(!self || !s || !self->hasEventDriverCached())return kIOReturnSuccess;
+        // Report 4: 3D Accelerometer (milli-g, little-endian int16 x3)
+        unsigned char accelRep[7]={
+            4,
+            static_cast<unsigned char>(s->gx & 0xff), static_cast<unsigned char>((s->gx >> 8) & 0xff),
+            static_cast<unsigned char>(s->gy & 0xff), static_cast<unsigned char>((s->gy >> 8) & 0xff),
+            static_cast<unsigned char>(s->gz & 0xff), static_cast<unsigned char>((s->gz >> 8) & 0xff),
+        };
+        if(IOBufferMemoryDescriptor *buf=IOBufferMemoryDescriptor::withBytes(accelRep,sizeof(accelRep),kIODirectionNone)) {
+            (void)self->submitReport(buf);
+            buf->release();
+        }
+        // Report 5: Tilt orientation (0.01 deg) when debounced 4-way orientation changes
+        if(s->orient>=0 && s->orient<=3 && s->orient!=self->lastOrient) {
+            static constexpr int16_t kTiltDeg[4][3]={
+                {    0,  9000, 0}, // 0: Portrait (0 deg)
+                { 9000,     0, 0}, // 1: Landscape Right (90 deg)
+                {    0, -9000, 0}, // 2: Portrait Upside Down (180 deg)
+                {-9000,     0, 0}, // 3: Landscape Left (270 deg)
+            };
+            const int16_t tx=kTiltDeg[s->orient][0], ty=kTiltDeg[s->orient][1], tz=kTiltDeg[s->orient][2];
+            unsigned char tiltRep[7]={
+                5,
+                static_cast<unsigned char>(tx & 0xff), static_cast<unsigned char>((tx >> 8) & 0xff),
+                static_cast<unsigned char>(ty & 0xff), static_cast<unsigned char>((ty >> 8) & 0xff),
+                static_cast<unsigned char>(tz & 0xff), static_cast<unsigned char>((tz >> 8) & 0xff),
+            };
+            if(IOBufferMemoryDescriptor *tbuf=IOBufferMemoryDescriptor::withBytes(tiltRep,sizeof(tiltRep),kIODirectionNone)) {
+                if(self->submitReport(tbuf)==kIOReturnSuccess) {
+                    self->lastOrient=s->orient;
+                }
+                tbuf->release();
+            }
+        }
+        return kIOReturnSuccess;
+    }
+    int32_t lastOrient=-1;
     bool hasEventDriverCached() {
         if(!eventDriverFound) {
             IORegistryEntry *driver=eventDriver(this,4);
@@ -398,7 +458,7 @@ public:
     OSString *newProductString() const override {return OSString::withCString(touchOnly?"Offline touch digitizer":"Offline HID input probe");}
     IOReturn newReportDescriptor(IOMemoryDescriptor **out) const override {
         if(!out)return kIOReturnBadArgument;
-        unsigned char combined[sizeof(descriptor)+sizeof(touchDescriptor)];
+        unsigned char combined[sizeof(descriptor)+sizeof(touchDescriptor)+sizeof(sensorDescriptor)];
         size_t size;
         if(touchOnly){size=sizeof(touchDescriptor);memcpy(combined,touchDescriptor,size);}
         else{
@@ -406,6 +466,7 @@ public:
             // Default: one device, keyboard collection first, digitizer second (the arrangement whose event driver
             // and user client attach on hardware); the separate digitizer device is the opt-in touch-split.
             if(touchEnabled){memcpy(combined+size,touchDescriptor,sizeof(touchDescriptor));size+=sizeof(touchDescriptor);}
+            memcpy(combined+size,sensorDescriptor,sizeof(sensorDescriptor));size+=sizeof(sensorDescriptor);
         }
         *out=IOBufferMemoryDescriptor::withBytes(combined,size,kIODirectionNone);
         return *out?kIOReturnSuccess:kIOReturnNoMemory;
@@ -465,6 +526,7 @@ public:
             if(&native_touch_set_sink)native_touch_set_sink(&NativeHidInput::touchNotify,this);
         }
         if(!touchOnly && &native_buttons_set_sink)native_buttons_set_sink(&NativeHidInput::buttonsNotify,this);
+        if(!touchOnly && &native_accel_set_sink)native_accel_set_sink(&NativeHidInput::sensorNotify,this);
         setProperty("OfflineInputProbe",true);
         native_hid_input_observed(2,0);
         timer->setTimeoutMS(1000);return true;
@@ -472,6 +534,7 @@ public:
     void stop(IOService *provider) override {
         if((touchOnly||touchEnabled) && &native_touch_set_sink)native_touch_set_sink(nullptr,nullptr);
         if(!touchOnly && &native_buttons_set_sink)native_buttons_set_sink(nullptr,nullptr);
+        if(!touchOnly && &native_accel_set_sink)native_accel_set_sink(nullptr,nullptr);
         if(timer){timer->cancelTimeout();inputLoop->removeEventSource(timer);OSSafeReleaseNULL(timer);}
         IOHIDDevice::stop(provider);
     }

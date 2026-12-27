@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Static definitions for providers absent from the OPD2515 Wave 3 archive.
-// Remove each fallback when linking its provider.
-#include "Opd2515Dp.h"
+// Weak/hidden fallback definitions for symbols not provided by the iPadOS 27
+// OPD2515 Wave 4+5 archive (macOS-only XNU UFS / FB-perf / BootGuard / crash dump).
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -10,7 +9,7 @@
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 #pragma clang diagnostic ignored "-Wmissing-variable-declarations"
 
-#define OPD_FALLBACK __attribute__((visibility("hidden")))
+#define OPD_FALLBACK __attribute__((weak, visibility("hidden")))
 
 // Optional ArmCpu sleep/idle controls
 OPD_FALLBACK int armcpu_psci_idle_control(int set, int value) { return -1; }
@@ -51,11 +50,10 @@ OPD_FALLBACK void native_gpu_trace_record(uint32_t event, uint32_t pid, const ui
 OPD_FALLBACK uint32_t native_gpu_trace_snapshot(void *out, uint32_t bytes) { return 0; }
 
 // Optional SoftwareAES / FairPlay / VMM-hide counters
+// (native_aes_nonce_key_uses, native_aes_registered, native_aes_unsupported_key
+//  are provided by NativeAES.cpp in Wave 4+5.)
 OPD_FALLBACK volatile uint32_t native_aes_fairplay_key_uses;
 OPD_FALLBACK volatile uint32_t native_aes_last_unsupported_selector;
-OPD_FALLBACK volatile uint32_t native_aes_nonce_key_uses;
-OPD_FALLBACK volatile uint32_t native_aes_registered;
-OPD_FALLBACK volatile uint32_t native_aes_unsupported_key;
 OPD_FALLBACK volatile uint32_t native_vmm_hide_hits;
 
 // Optional backlight / panel / display standby hooks
@@ -103,42 +101,65 @@ OPD_FALLBACK void sheng_power_policy_set_mode(uint32_t mode, int from_userspace)
 OPD_FALLBACK volatile int32_t sheng_power_policy_stats[4];
 OPD_FALLBACK volatile uint32_t sheng_system_sleeping;
 
-// Optional VideoToolbox paravirt telemetry (multi-line weak_import in BootLog.c)
-OPD_FALLBACK volatile uint32_t vt_host_error_stage;
-OPD_FALLBACK volatile uint32_t vt_host_errors;
-OPD_FALLBACK volatile uint32_t vt_host_frames_dropped;
-OPD_FALLBACK volatile uint32_t vt_host_frames_in;
-OPD_FALLBACK volatile uint32_t vt_host_frames_out;
-OPD_FALLBACK volatile uint32_t vt_host_sessions;
-OPD_FALLBACK volatile uint32_t vt_paravirt_messages;
-OPD_FALLBACK volatile uint32_t vt_paravirt_opens;
-OPD_FALLBACK volatile uint32_t vt_paravirt_refused;
-OPD_FALLBACK volatile uint32_t vt_paravirt_stage;
-
-// The DPU owns dpout. No external sink, cold restore, sleep governor,
-// crash exporter, thermal sensors or AOP mailbox is present in Wave 3.
-OPD_FALLBACK bool opd2515_dp_get_link(struct Opd2515DpLink *out) { return false; }
-OPD_FALLBACK bool opd2515_dp_is_idle(void) { return true; }
-OPD_FALLBACK bool opd2515_dp_rest(void) { return true; }
-OPD_FALLBACK int opd2515_dp_set_mode(uint32_t index) { return -1; }
-OPD_FALLBACK void opd2515_dp_stream(bool on) {}
-OPD_FALLBACK int opd2515_dispcold_save(void) { return -1; }
-OPD_FALLBACK int opd2515_dispcold_restore(void) { return -1; }
-OPD_FALLBACK int opd2515_buttons_is_sleep_paced(void) { return 0; }
-OPD_FALLBACK uint32_t opd2515_quiet_delay_ms(uint32_t mult) { return 0; }
-OPD_FALLBACK int opd2515_sleep_has_watchdog(void) { return 0; }
-OPD_FALLBACK int opd2515_dump_ws_crash(int force) { return -1; }
-OPD_FALLBACK int opd2515_qmp_send(const char *msg) { return -1; }
-OPD_FALLBACK int opd2515_power_saver_on(void) { return 0; }
-OPD_FALLBACK uint32_t opd2515_thermal_get_profile_gen(void) { return 0; }
-OPD_FALLBACK int32_t opd2515_thermal_get_gpu_deci(void) { return -1000; } // kTsensInvalidDeciC
-OPD_FALLBACK void opd2515_thermal_get_gpu_policy(uint8_t *pressure, int32_t *passive,
-                                      int32_t *cool, const uint32_t **caps) {
-    // Use the existing highest pressure cap while sensor readings are unavailable.
-    if (pressure) *pressure = 3;
-    if (passive) *passive = 1050;
-    if (cool) *cool = 1000;
-    if (caps) *caps = NULL;
+// Passive read-only BootGuard stubs (iPadOS 27 dual-boot uses static p17 slots,
+// never writes PMK8550 SDAM or triggers canary auto-reboots).
+OPD_FALLBACK void opd2515_boot_guard_init(void) {}
+OPD_FALLBACK void opd2515_boot_guard_format_status(char *buf, size_t cap) {
+    if (buf && cap) {
+        static const char kMsg[] = "state=passive slot=ipados27 confirmed=1";
+        size_t n = sizeof(kMsg) - 1;
+        if (n >= cap) n = cap - 1;
+        for (size_t i = 0; i < n; ++i) buf[i] = kMsg[i];
+        buf[n] = '\0';
+    }
 }
+OPD_FALLBACK const char *opd2515_boot_guard_slot_name(void) { return "ipados27"; }
+OPD_FALLBACK int opd2515_boot_guard_is_confirmed(void) { return 1; }
+OPD_FALLBACK int opd2515_boot_guard_ctl(int op) { return 0; }
+
+// macOS-only crash exporter & XNU-resident UFS / FB-perf hooks (iPadOS 27 uses
+// drivers/ShengUfs + NativeLegacyDisplay instead of bsd/dev/sm8845_ufs.c).
+OPD_FALLBACK int opd2515_dump_ws_crash(int force) { return -1; }
+OPD_FALLBACK volatile uint64_t opd2515_ufs_iokit_reads;
+OPD_FALLBACK volatile uint64_t opd2515_ufs_iokit_bytes;
+OPD_FALLBACK volatile uint32_t opd2515_ufs_iokit_read_errors;
+OPD_FALLBACK void sm8845_ufs_dump_diag(void) {}
+OPD_FALLBACK void sm8845_ufs_run_bench(void) {}
+OPD_FALLBACK uint64_t sm8845_ufs_get_io_ops(void) { return 0; }
+OPD_FALLBACK uint32_t sm8845_ufs_get_inflight(void) { return 0; }
+OPD_FALLBACK void sm8845_ufs_set_io_boost_hook(void (*fn)(void)) {}
+OPD_FALLBACK void sm8845_ufs_coherent_check(void) {}
+OPD_FALLBACK void sm8845_ufs_store_stats(uint64_t *writes, uint64_t *blocks, uint64_t *syncs) {
+    if (writes) *writes = 0;
+    if (blocks) *blocks = 0;
+    if (syncs) *syncs = 0;
+}
+OPD_FALLBACK int sm8845_ufs_esp_get_info(uint64_t *first_lba, uint64_t *blocks,
+                                         int *rw_active, uint32_t *lease_rem_sec) {
+    if (first_lba) *first_lba = 0;
+    if (blocks) *blocks = 0;
+    if (rw_active) *rw_active = 0;
+    if (lease_rem_sec) *lease_rem_sec = 0;
+    return 0;
+}
+OPD_FALLBACK int sm8845_ufs_esp_set_lease(uint32_t seconds) { return -1; }
+OPD_FALLBACK void opd2515_esp_notify_rw_changed(void) {}
+OPD_FALLBACK const char *opd2515_root_policies_get_sha256(void) { return ""; }
+OPD_FALLBACK const char *opd2515_root_policies_get_content_sha256(void) { return ""; }
+OPD_FALLBACK uint32_t opd2515_fb_perf_get_snapshot(uint16_t *outFpsX10, uint16_t *outDistinctFpsX10,
+                                                   uint32_t *outP50Us, uint32_t *outP99Us,
+                                                   uint32_t *outIn2p95Us, uint32_t *outScanOvl) {
+    if (outFpsX10) *outFpsX10 = 0;
+    if (outDistinctFpsX10) *outDistinctFpsX10 = 0;
+    if (outP50Us) *outP50Us = 0;
+    if (outP99Us) *outP99Us = 0;
+    if (outIn2p95Us) *outIn2p95Us = 0;
+    if (outScanOvl) *outScanOvl = 0;
+    return 0;
+}
+OPD_FALLBACK uint32_t opd2515_fb_perf_get_mode(void) { return 0; }
+OPD_FALLBACK void opd2515_fb_perf_set_mode(uint32_t mode) {}
+OPD_FALLBACK void opd2515_fb_notify_blank_suppressed(void) {}
+OPD_FALLBACK volatile uint32_t opd2515_ui_swap_mask;
 
 #undef OPD_FALLBACK

@@ -10,6 +10,7 @@
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSSymbol.h>
 #include <kern/clock.h>
+#include <kern/thread_call.h>
 #include <pexpert/pexpert.h>
 #include "Opd2515Backlight.h"
 
@@ -20,6 +21,8 @@ int opd2515_dpu_get_backlight_pct(void);
 void opd2515_backlight_publish(int pct);
 void opd2515_backlight27_probe(void);
 void opd2515_backlight_set_screen_off(int off);
+int opd2515_backlight27_is_active(void);
+void opd2515_buttons_set_screen_off(int off, const char *reason);
 extern volatile uint32_t native_legacy_panel_off;
 }
 
@@ -27,8 +30,25 @@ namespace {
 using namespace opd2515_bl;
 IOService *gService;
 IOLock *gLock;
+thread_call_t gScreenCall;
+volatile int32_t gPendingOff = -1;
 int gLastPct = 55;
 uint64_t gManualOffUntil = 0;
+
+void screenTransitionWork(thread_call_param_t, thread_call_param_t) {
+    for (;;) {
+        IOLockLock(gLock);
+        const int32_t want = gPendingOff;
+        gPendingOff = -1;
+        IOLockUnlock(gLock);
+        if (want != 0 && want != 1) break;
+        opd2515_buttons_set_screen_off(want, "bl");
+    }
+}
+
+void scheduleScreenStateLocked(int wantOff) {
+    gPendingOff = wantOff ? 1 : 0;
+}
 constexpr uint32_t kCurve[] = {
     0, 30u<<16, 36u<<16, 44u<<16, 54u<<16, 66u<<16, 80u<<16, 98u<<16, 120u<<16,
     147u<<16, 179u<<16, 219u<<16, 268u<<16, 328u<<16, 401u<<16, 491u<<16, kMaxNits<<16
@@ -104,22 +124,34 @@ public:
         const int32_t raw = static_cast<int32_t>((n ? n : level)->unsigned32BitValue());
         const int pct = raw <= 0 ? 0 : static_cast<int>(n ? pctFromFixedNits(raw) : pctFromSlider(raw));
         IOLockLock(gLock);
+        bool enterWork = false;
         if (pct == 0) {
-            __atomic_store_n(&native_legacy_panel_off, 1u, __ATOMIC_RELEASE);
             opd2515_dpu_set_backlight(0);
             publish(this, 0);
+            if (__atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) == 0u || gPendingOff == 0) {
+                scheduleScreenStateLocked(1);
+                enterWork = true;
+            }
         } else {
             const uint32_t off = __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE);
             if (!off || mach_absolute_time() >= gManualOffUntil) {
                 gLastPct = pct;
-                if (off) {
+                if (off || gPendingOff == 1) {
                     gManualOffUntil = 0;
-                    __atomic_store_n(&native_legacy_panel_off, 0u, __ATOMIC_RELEASE);
+                    // Override any queued OFF and wake through the unified screen-state owner
+                    // so DPU ULPS, Goodix touch, and backlight come up together.
+                    scheduleScreenStateLocked(0);
+                    enterWork = true;
+                } else {
+                    gPendingOff = -1;
+                    opd2515_dpu_set_backlight(pct);
                 }
-                opd2515_dpu_set_backlight(pct);
             }
         }
         IOLockUnlock(gLock);
+        if (enterWork && gScreenCall) {
+            thread_call_enter(gScreenCall);
+        }
         return kIOReturnSuccess;
     }
 };
@@ -147,6 +179,10 @@ extern "C" void opd2515_backlight_publish(int pct) {
 extern "C" void opd2515_backlight_set_screen_off(int off) {
     if (!gLock) return;
     IOLockLock(gLock);
+    // Direct screen transition supersedes any stale queued opposite request.
+    if (gPendingOff == (off ? 0 : 1)) {
+        gPendingOff = -1;
+    }
     if (off) {
         uint64_t grace = 0;
         nanoseconds_to_absolutetime(800000000ULL, &grace);
@@ -161,11 +197,16 @@ extern "C" void opd2515_backlight_set_screen_off(int off) {
     IOLockUnlock(gLock);
 }
 
+extern "C" int opd2515_backlight27_is_active(void) {
+    return __atomic_load_n(&gService, __ATOMIC_ACQUIRE) != nullptr ? 1 : 0;
+}
+
 extern "C" void opd2515_backlight27_probe(void) {
     unsigned enabled = 0;
     if (!PE_parse_boot_argn("backlight", &enabled, sizeof(enabled)) || !enabled || gLock) return;
     gLock = IOLockAlloc();
     if (!gLock) return;
+    if (!gScreenCall) gScreenCall = thread_call_allocate(screenTransitionWork, nullptr);
     const int cur = opd2515_dpu_get_backlight_pct();
     gLastPct = cur > 0 ? cur : 55;
     IOService *provider = IOService::getPlatform();

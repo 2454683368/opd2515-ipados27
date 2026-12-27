@@ -42,6 +42,18 @@ static const char lite_jobs[]=
  // wrote its power database, BackgroundShortcutRunner 0.3 to 0.5 all boot, duetexpertd 0.17 in Safari). Temporarily disabled to measure.
  "com.apple.PerfPowerServices,com.apple.PerfPowerServicesExtended,com.apple.perfpowermetricd,com.apple.siriinferenced,"
  "com.apple.siriknowledged,com.apple.siriactionsd,com.apple.duetexpertd,com.apple.modelcatalogd";
+// lite=3: daily-driver power-saving profile for Wave 4+5 with Apple ID, iCloud, App Store, and Apple Music enabled.
+// Keeps identityservicesd, adid, amsengagementd, icloud, and maild alive while still disabling CPU-hog telemetry,
+// Siri indexing, and SEP-only fairplayd.A2 (which AppleAuthStore requires disabled).
+static const char auth_lite_jobs[]=
+ "com.apple.locationd,com.apple.CommCenter,"
+ "com.apple.photoanalysisd,com.apple.mediaanalysisd,com.apple.mediastream.mstreamd,"
+ "com.apple.findmy.findmybeaconingd,com.apple.familycircled,com.apple.financed,com.apple.softwareupdateservicesd,"
+ "com.apple.ndoagent,com.apple.biomesyncd,com.apple.eyereliefd,"
+ "com.apple.fairplayd.A2,com.apple.passd,com.apple.mobile.obliteration,com.apple.coreduetd,"
+ "com.apple.aonsensed,com.apple.fskit.fskitd,com.apple.seputil,"
+ "com.apple.PerfPowerServices,com.apple.PerfPowerServicesExtended,com.apple.perfpowermetricd,com.apple.siriinferenced,"
+ "com.apple.siriknowledged,com.apple.siriactionsd,com.apple.duetexpertd,com.apple.modelcatalogd";
 // The board's always-on switches (pexpert/gen/bootargs.c reads them after the command line, which wins), so the boot loader's line,
 // at most 1000 bytes, carries only what changes between images: the staged system apps' view over /Applications (their icons), the
 // data-protection class kept on the unencrypted Data volume (PosterBoard's wallpaper store), and the camera daemon off (no camera:
@@ -74,6 +86,13 @@ char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 uefi-watchd
     " timebase-user=1 cs-lazy=1 keyboard-lone=1 armcpu-edge=1 boot-payload-release=1 thermal=1 thermal-ms=100 thermal-level=1 cpufreq-boost=1 board-clock=7 gpu-pool=0 acm_fastsim=1"
     " vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd"
     " gpu-owned-coherent=1 gpu-bundle-system=1 gop-timed-present=1 disable-watchdogd=1 offline-legacy-cpu-present=1"
+#else
+    " backlight=1 buttons=1 offline-key-events=1 aks=1 aks-sls=3"
+    " offline-hid-input=1 offline-hid-home=1 touchprobe=2 touchspi=20 touch-hid=1 opd-dynvol=1"
+    " dpu-hw-vblank=1 opd-dispidle=1 opd-quiet=1 opd-gpu-restart=1 platform-sleep=1"
+    " awdl=1 bluetooth=1 audio=5 vt-paravirt=1 opd-stage7=2 opd-fastchg=61"
+    " ios-auth-compat=1 ios-store-compat=1 music-bridge=1"
+    " vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd"
 #endif
     ;
 static char policy[2048],jobs[200],enable_jobs[200];
@@ -116,7 +135,7 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  PE_parse_boot_argn("disable-watchdogd",&enabled,sizeof(enabled));
  if(!PE_parse_boot_argn("disable-jobs",jobs,sizeof(jobs)))jobs[0]=0;jobs[sizeof(jobs)-1]=0;
  if(!PE_parse_boot_argn("enable-jobs",enable_jobs,sizeof(enable_jobs)))enable_jobs[0]=0;enable_jobs[sizeof(enable_jobs)-1]=0;
- int lite=0;PE_parse_boot_argn("lite",&lite,sizeof(lite));if(lite!=1 && lite!=2)lite=0;
+ int lite=0;PE_parse_boot_argn("lite",&lite,sizeof(lite));if(lite!=1 && lite!=2 && lite!=3)lite=0;
  if(enabled!=1)enabled=0;
  for(const char *c=enable_jobs;*c;++c)if(!((*c>='a'&&*c<='z')||(*c>='A'&&*c<='Z')||(*c>='0'&&*c<='9')||*c=='.'||*c=='-'||*c==','))return EINVAL;
  for(const char *c=jobs;*c;++c)if(!((*c>='a'&&*c<='z')||(*c>='A'&&*c<='Z')||(*c>='0'&&*c<='9')||*c=='.'||*c=='-'||*c==','))return EINVAL;
@@ -133,7 +152,8 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  if(!enabled && !jobs[0] && !enable_jobs[0] && !lite)return 0;
  policy[0]=0;strlcat(policy,policy_head,sizeof(policy));
  if(enabled)strlcat(policy,policy_watchdogd,sizeof(policy));
- if(lite)for(const char *c=lite_jobs;*c;) {if((error=append_job(&c)))return error;}
+ if(lite==1 || lite==2)for(const char *c=lite_jobs;*c;) {if((error=append_job(&c)))return error;}
+ if(lite==3)for(const char *c=auth_lite_jobs;*c;) {if((error=append_job(&c)))return error;}
  if(lite==2) {
   const char *icon_agent="com.apple.iconservices.iconservicesagent";
   if((error=append_job(&icon_agent)))return error;

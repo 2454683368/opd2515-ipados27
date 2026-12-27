@@ -76,7 +76,7 @@
 #include <sys/signal.h>
 #include <vm/memory_types.h>
 #include "Opd2515AgxBoHold.h"
-#if defined(XNU_TARGET_OS_OSX)
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include "Opd2515AgxNmFallback.h"
 #include "Opd2515AgxSurface.h"
 #endif
@@ -85,7 +85,7 @@
 
 extern "C" void proc_selfname(char * buf, int size);
 extern "C" int proc_selfpid(void);
-#if defined(XNU_TARGET_OS_OSX)
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 extern "C" void psignal(proc_t p, int sig);
 extern "C" int opd2515_buttons_is_screen_off(void);
 extern "C" volatile uint32_t native_legacy_swap_accepted_count;
@@ -103,7 +103,7 @@ extern "C" kern_return_t iokit_physical_descriptor_close_notify(IOMemoryDescript
 
 /* the contract's names (piano 613a209 docs/drivers/gpu-userspace.md:158-165, gpu.md:43-45) */
 static const char kAGXClassName[] = "AGXAccelerator";
-#if defined(XNU_TARGET_OS_OSX)
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 static const char kAGXBaseName[] = "IOAccelerator";
 static const char kAGXBaseKext[] = "com.apple.iokit.IOGraphicsFamily";
 #else
@@ -115,7 +115,7 @@ static const char kAGXPluginName[] = "NativeAdrenoMetal";
 static const char kAGXPluginClassName[] = "NativeAdrenoMetalDevice";
 static const char kAGXMatchCategory[] = "IOAccelerator";
 /* Adreno740 7487f72 NativeAdrenoPublish.cpp:28-35: the process that composes the display */
-#if defined(XNU_TARGET_OS_OSX)
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 static const char kRenderServer[] = "WindowServer";
 #else
 static const char kRenderServer[] = "backboardd";
@@ -175,7 +175,7 @@ public:
 	using IOService::newUserClient;
 	virtual IOReturn newUserClient(task_t owningTask, void * securityID, UInt32 type, OSDictionary * properties,
 	    IOUserClient ** handler) APPLE_KEXT_OVERRIDE;
-#if defined(XNU_TARGET_OS_OSX)
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 	using IOService::copyProperty;
 	virtual OSObject * copyProperty(const OSSymbol * key) const APPLE_KEXT_OVERRIDE;
 	virtual OSObject * copyProperty(const OSString * key) const APPLE_KEXT_OVERRIDE;
@@ -219,7 +219,7 @@ AGXAccelerator::getMetaClass() const
 
 OSDefineOperatorMethods(AGXAccelerator)
 
-#if defined(XNU_TARGET_OS_OSX)
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 static volatile SInt32 agx_opens, agx_reads;
 #else
 static volatile SInt32 agx_opens;
@@ -239,6 +239,9 @@ AGXAccelerator::start(IOService * provider)
 	}
 	setProperty("NativeAdrenoRenderServer", kRenderServer);
 	setProperty("model", "Qualcomm Adreno 829");
+#if !defined(XNU_TARGET_OS_OSX) || !XNU_TARGET_OS_OSX
+	setProperty("NativeSandboxGrantProcess", "*");
+#endif
 	plugin = OSDynamicCast(OSString, getProperty("MetalPluginName"));
 	pluginClass = OSDynamicCast(OSString, getProperty("MetalPluginClassName"));
 	registerService();
@@ -1364,8 +1367,7 @@ agx_stat_page(void)
 	}
 	return agx_stat_md;
 }
-#if defined(XNU_TARGET_OS_OSX)
-
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 /*
  * IOSurfaceLock waits until the GPU has finished writing the surface: how, and who counts as its writer, is in
  * Opd2515AgxSurface.h. Here is what that needs from the system. The names are IOSurface.kext's own members, called with the
@@ -1579,7 +1581,7 @@ class AGXDeviceUserClient : public IOUserClient
 	uint64_t mCleanKb_, rCleanKb_;
 	IOReturn manifest(uint32_t method, const void * in, uint32_t inSize, void * out, uint32_t * outSize);
 	void scopedClean(const AGXSubmitView * s);
-#if defined(XNU_TARGET_OS_OSX)
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 	uint32_t watching_;             /* imports ever named by this client: none, and a submission has nothing to note */
 	void nameImport(uint64_t handle, uint32_t id);
 	void noteWrites(const AGXSubmitView * s, uint32_t fence);
@@ -2046,7 +2048,7 @@ AGXDeviceUserClient::mount(void)
 			next_ = 1;
 			queues_ = 1;
 			live_ = true;
-#if defined(XNU_TARGET_OS_OSX)
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 			if (agx_is_render_server(name_, sizeof(name_))) {
 				agx_render_pid = pid_;
 			}
@@ -2396,7 +2398,7 @@ AGXDeviceUserClient::shut(void)
 		if (gone[i].handle != 0 && gone[i].memory != NULL) {
 			(void)releaseBo(gone[i].memory, gone[i].view, gone[i].hold, gone[i].bytes, !gone[i].imported, gone[i].cc);
 		}
-#if defined(XNU_TARGET_OS_OSX)
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 		agx_surface_unwatch(gone[i].watch);
 #endif
 	}
@@ -2566,7 +2568,7 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 		if ((kfp_ & 1) != 0 && gpu_ == &agx_a840 && agx_stat_page() != NULL) {
 			p.flags |= kAGXParamsStatusPage;
 		}
-#if defined(XNU_TARGET_OS_OSX)
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 		/* only together with manifests: they say what a submission writes */
 		if (agx_cpulock != 0 && (p.flags & kAGXParamsManifestFlex) != 0) {
 			p.flags |= kAGXParamsSurfaceLockWaits;
@@ -2683,7 +2685,7 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 			/* iceagx_wc=0: g6b-1's (c114a2b): pageable write-combined memory, zeroed through a passing kernel view */
 			IOMemoryMap * passing = NULL;
 
-			md = IOBufferMemoryDescriptor::inTaskWithOptions(NULL, kIODirectionInOut | kIOMemoryPageable |
+			md = IOBufferMemoryDescriptor::inTaskWithOptions(NULL, static_cast<IOOptionBits>(kIODirectionInOut) | kIOMemoryPageable |
 			    kIOMapWriteCombineCache, (vm_size_t)round_page_64(a->bytes), PAGE_SIZE);
 			if (md != NULL && md->prepare() != kIOReturnSuccess) {
 				OSSafeReleaseNULL(md);
@@ -2703,7 +2705,7 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 		} else if (!agx_bo_use_kva()) {
 			const uint64_t span = round_page_64(a->bytes);
 
-			md = IOBufferMemoryDescriptor::inTaskWithOptions(NULL, kIODirectionInOut | kIOMemoryPageable |
+			md = IOBufferMemoryDescriptor::inTaskWithOptions(NULL, static_cast<IOOptionBits>(kIODirectionInOut) | kIOMemoryPageable |
 			    kIOMapDefaultCache, (vm_size_t)span, PAGE_SIZE);
 			if (md != NULL && md->prepare() != kIOReturnSuccess) {
 				OSSafeReleaseNULL(md);
@@ -2724,7 +2726,7 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 				    "write-back inner-shareable, no write-combine walk (iceagx_cc=2, the probe passed)\n", name_, a->bytes);
 			}
 		} else {
-			md = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kIODirectionInOut | kIOMemoryMapperNone,
+			md = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, static_cast<IOOptionBits>(kIODirectionInOut) | kIOMemoryMapperNone,
 			    (vm_size_t)round_page_64(a->bytes), ((1ull << 36) - 1) & ~(uint64_t)PAGE_MASK);
 			if (md != NULL && md->prepare() != kIOReturnSuccess) {
 				OSSafeReleaseNULL(md);
@@ -2869,7 +2871,7 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 	uint64_t freedBytes = 0;
 	bool freedOwned = false;
 	bool freedCc = false;
-#if defined(XNU_TARGET_OS_OSX)
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 	uint32_t freedWatch = 0, surface = 0, wrote = 0;
 	uint64_t named = 0;
 #endif
@@ -2890,7 +2892,7 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 		} else {
 			memcpy(bo->meta, m->text, m->bytes);
 			bo->meta_bytes = m->bytes;
-#if defined(XNU_TARGET_OS_OSX)
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 			if (bo->imported && opd2515_surface::parseName(m->text, m->bytes, &surface)) {
 				named = bo->handle;             /* (below, without lock_) */
 			}
@@ -3174,7 +3176,7 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 					 */
 					IOLog("agx: %s: BoFree %llu (%llu bytes at %#llx): the TLB sync did not finish: its pages are kept "
 					    "(icegpu_tlbkeep)\n", name_, bo->handle, bo->bytes, bo->iova);
-#if defined(XNU_TARGET_OS_OSX)
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 					freedWatch = bo->watch;
 #endif
 					bzero(bo, sizeof(*bo));
@@ -3190,7 +3192,7 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 			freedBytes = bo->bytes;
 			freedOwned = !bo->imported;
 			freedCc = bo->cc;
-#if defined(XNU_TARGET_OS_OSX)
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 			freedWatch = bo->watch;
 #endif
 			bzero(bo, sizeof(*bo));
@@ -3463,7 +3465,7 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 			}
 		}
 		((AGXAbiU64 *)out)->value = fence;
-#if defined(XNU_TARGET_OS_OSX)
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 		wrote = view != NULL && watching_ != 0 ? fence : 0;
 #endif
 		break;
@@ -3473,7 +3475,7 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 		break;
 	}
 	IOLockUnlock(lock_);
-#if defined(XNU_TARGET_OS_OSX)
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 	if (wrote != 0) {
 		noteWrites(view, wrote);
 	}
@@ -3492,7 +3494,7 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 	return r;
 }
 
-#if defined(XNU_TARGET_OS_OSX)
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 /* The client said which IOSurface an import is (Opd2515AgxSurface.h, parseName): from now on a CPU lock of it waits for what this
  * connection draws into it. Without lock_ held. A surface the client may not see, one with other memory than the import's, or no
  * room: as if it had not said it. */
@@ -3900,7 +3902,7 @@ agx_list_has(const char * list, const char * name)
 	return false;
 }
 
-#if defined(XNU_TARGET_OS_OSX)
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 /*
  * NMR (b) (5 Dec), agx-nmfb (built in =1; agx-nmfb=0 on a line: strikes are counted and logged, nothing is turned off):
  * the way back to AdrenoMetal when the render server cannot start on NativeMetal. Run wsnm1 is the case: WindowServer
@@ -4185,7 +4187,7 @@ agx_client_listed(const char * name)
 	if (state < 0) {
 		state = PE_parse_boot_arg_str("iceagx_clients", list, sizeof(list)) && list[0] != '\0' ? 1 : 0;
 	}
-#if defined(XNU_TARGET_OS_OSX)
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 	return state == 0 || agx_list_has(list, name) || agx_nm_route(name) != 0;     /* (agx-nmone=0: agx_nmv2) */
 #else
 	return state == 0 || agx_list_has(list, name);
@@ -4256,7 +4258,7 @@ AGXAccelerator::newUserClient(task_t owningTask, void * securityID, UInt32 type,
 	return kIOReturnSuccess;
 }
 
-#if defined(XNU_TARGET_OS_OSX)
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 /*
  * who looks for the plug-in: Metal's discovery reads MetalPluginName in every process that asks for a device. For an agx-nmv2
  * process (above) the answer to MetalPluginName / MetalPluginClassName is NativeMetal's (returned, retained), and the line
@@ -4478,7 +4480,7 @@ agx_personality_add(void)
 	    agx_set(personality, "MetalPluginName", kAGXPluginName) &&
 	    agx_set(personality, "MetalPluginClassName", kAGXPluginClassName)) {
 		const OSObject * objects[1] = { personality };
-#if defined(XNU_TARGET_OS_OSX)
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 		uint32_t glbundle = 0;
 
 		/*
@@ -5086,7 +5088,7 @@ agx_selftest2(AGXAccelerator * agx, uint32_t mode)
 		AGX_EXPECT("markers are no opens", agx_opens == opens && m == NULL ? kIOReturnSuccess : kIOReturnInternalError,
 		    kIOReturnSuccess);
 	}
-#if defined(XNU_TARGET_OS_OSX)
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 	step = "nm fallback";
 	AGX_EXPECT("nm fallback", agx_nmfb_selftest() ? kIOReturnSuccess : kIOReturnInternalError, kIOReturnSuccess);
 	IOLog("agx: selftest nm fallback PASS: 1 end keeps NativeMetal, a swap clears, 2 ends turn it off, not armed never\n");

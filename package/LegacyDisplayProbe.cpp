@@ -55,6 +55,11 @@ static bool publishOrMatchWord(IORegistryEntry *entry,const char *key,uint32_t v
 extern "C" {
 volatile uint32_t native_legacy_stage;
 void opd2515_dog_init(void);
+void opd2515_software_aes_probe(void);
+void opd2515_wifi_ifnet27_static_init(void);
+void opd2515_audio_init(void);
+void opd2515_rproc_init(void);
+void unixnu_fairplay_pager_init(void);
 void opd2515_dpu_probe_init(void);
 void opd2515_backlight27_probe(void);
 void opd2515_agx_static_init(void);
@@ -711,7 +716,12 @@ void native_legacy_display_late_probe(void) {
     opd2515_dpu_probe_init();
     if (native_legacy_meta_status == 0) opd2515_backlight27_probe();
     {thread_t thread = nullptr; if (kernel_thread_start(busyReport, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);}
+    opd2515_software_aes_probe();
     native_keystore_probe();
+    opd2515_wifi_ifnet27_static_init();
+    opd2515_audio_init();
+    opd2515_rproc_init();
+    unixnu_fairplay_pager_init();
     opd2515_input_bridge_start();
     IOService *display=pendingLegacyDisplay;if(!display){native_legacy_display_checkpoint();return;}pendingLegacyDisplay=nullptr;
     native_legacy_surface_status=OSKextLoadKextWithIdentifier("com.apple.iokit.IOSurface");

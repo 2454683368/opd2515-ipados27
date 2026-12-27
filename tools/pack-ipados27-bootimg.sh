@@ -30,7 +30,13 @@ if [ -z "$SEED" ]; then
   exit 1
 fi
 
-DEFAULT_ARGS="cpus=8 smp=1 armcpu-self-ipi=1 armcpu-edge=1 use_contiguous_hint=0 kt_fixed_zones=120 -no_slto_panic sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 disable-watchdogd=1 lite=1 reclaim-bs=1 outside-splash-tail=0 native-source-storage=1 native-ufs-root=1 data-persist=2 log=1 owner-staged-apps=1 owner-dataprotect=1 appsync=1 no-lc=1 ci-mps=0 offline-mobile-graphics-load=1 offline-mobile-graphics-client=1 offline-legacy-register=1 offline-legacy-gop=1 offline-legacy-unit-scale=2 offline-legacy-pm=1 offline-legacy-validate=1 offline-legacy-transfer=1 offline-legacy-cpu-present=1 offline-legacy-phase=4 dpu-scanout=2 opd-dispidle=1 vsync=120 vsync-fixed=1 ca-triple-buffer=1 fb-gpu=1 fb-bgra=1 tu-cb=0 gpu-addon=1 gpuprobe=199 backlight=1 offline-key-events=1 aks=1 aks-sls=3 usbcon=1 opd-dog=1 offline-hid-input=1 offline-hid-home=1 touchprobe=2 touchspi=20 touch-hid=1 buttons=1"
+DEFAULT_ARGS=$(python3 - "$DEV/board.toml" <<'PY'
+import sys, tomllib
+from pathlib import Path
+cfg = tomllib.loads(Path(sys.argv[1]).read_text())
+print(" ".join(cfg["payload"]["kernel_args"]))
+PY
+)
 KERNEL_ARGS=${UNIXNU_KERNEL_ARGS:-"$DEFAULT_ARGS"}
 
 if [ "${#KERNEL_ARGS}" -ge 1020 ]; then
