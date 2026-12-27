@@ -150,6 +150,63 @@ print(f"Prelink: {len(stubs)} stubbed, {missing} missing, critical hits {hits}")
 if hits or len(stubs) > 60 or missing > 4:
     raise SystemExit("Prelink quality gate failed. Check Xcode and 24A446 anchors.")
 PY
+kernel="$DIR/kernel/kernel.macho"
+if [[ ! -f "$kernel" ]]; then
+    kernel=$(find "$DIR/kernel" -name kernel.macho -print | sed -n '1p')
+fi
+python3 - "${kernel:?Missing prelinked kernel.macho}" <<'PY'
+import struct, sys
+from pathlib import Path
+data = Path(sys.argv[1]).read_bytes()
+_, _, _, _, ncmds, _, _, _ = struct.unpack_from("<IIIIIIII", data, 0)
+off = 32
+outer = {}
+filesets = []
+for _ in range(ncmds):
+    cmd, cs = struct.unpack_from("<II", data, off)
+    if cmd == 0x19:
+        name = data[off+8:off+24].rstrip(b"\x00").decode("ascii", "replace")
+        va, vs = struct.unpack_from("<QQ", data, off+24)
+        outer[name] = (va, vs)
+    elif cmd == 0x80000035:
+        _, fo, so = struct.unpack_from("<QQI", data, off+8)
+        fname = data[off+so:data.find(b"\x00", off+so)].decode("ascii", "replace")
+        filesets.append((fname, fo))
+    off += cs
+if "__NATIVE_DATA" in outer:
+    raise SystemExit(f"FATAL: kernel __DATA spilled into __NATIVE_DATA ({outer['__NATIVE_DATA']}); arm_vm_init.c:2066 will assert before PE_create_console!")
+kfo = next((fo for fn, fo in filesets if fn == "com.apple.kernel"), None)
+if kfo is None or "__DATA" not in outer:
+    raise SystemExit("FATAL: missing com.apple.kernel or outer __DATA in prelinked Mach-O")
+def seg_map(fo):
+    _, _, _, _, kncmds, _, _, _ = struct.unpack_from("<IIIIIIII", data, fo)
+    koff = fo + 32
+    m = {}
+    for _ in range(kncmds):
+        kcmd, kcs = struct.unpack_from("<II", data, koff)
+        if kcmd == 0x19:
+            ks = data[koff+8:koff+24].rstrip(b"\x00").decode("ascii", "replace")
+            kva, kvs = struct.unpack_from("<QQ", data, koff+24)
+            m[ks] = (kva, kvs)
+        koff += kcs
+    return m
+ksegs = seg_map(kfo)
+kc_va, kc_sz = outer["__DATA"]
+kd_va, kd_sz = ksegs["__DATA"]
+pd_va, pd_sz = ksegs["__PRELINK_DATA"]
+kext_data = []
+for fn, fo in filesets:
+    if fn == "com.apple.kernel":
+        continue
+    sm = seg_map(fo)
+    if "__DATA" in sm and sm["__DATA"][1] > 0:
+        kext_data.append((sm["__DATA"][0], sm["__DATA"][0] + sm["__DATA"][1], fn))
+kext_data.sort()
+first_kext_va = kext_data[0][0] if kext_data else kc_va + kc_sz
+print(f"Mach-O DATA gate: kernel __DATA={kd_sz/1024:.1f} KiB ({hex(kd_va)}..{hex(kd_va+kd_sz)}), first_kext={hex(first_kext_va)} (headroom={(first_kext_va - (kd_va + kd_sz))/1024:.1f} KiB), __PRELINK_DATA={hex(pd_va)}+{pd_sz}")
+if not (kc_va <= kd_va and kd_va + kd_sz <= first_kext_va and kd_va + kd_sz <= kc_va + kc_sz and kc_va <= pd_va and pd_va + pd_sz <= kc_va + kc_sz):
+    raise SystemExit("FATAL: arm_vm_init.c:2065-2066 __DATA / __PRELINK_DATA containment or kext-overlap invariant violated!")
+PY
 if [[ $SKIP_BOOTIMG == 1 ]]; then
     echo "Kernel ready in $DIR/kernel. Skipping boot image and kit."
     exit 0

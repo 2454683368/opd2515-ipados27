@@ -144,7 +144,7 @@ struct QmiRxSlot {
 };
 IOSimpleLock *gQmiLock = nullptr;
 IOLock       *gWifiMissionLock = nullptr;
-QmiRxSlot gQmiRing[kQmiRingCap];
+QmiRxSlot    *gQmiRing = nullptr;
 uint32_t gQmiHead = 0, gQmiCount = 0;
 volatile uint32_t gQmiRxSeq = 0;
 volatile uint32_t gQmiDropCnt = 0;
@@ -199,7 +199,7 @@ void wifiQrtrRxCb(uint32_t srcNode, uint32_t srcPort, const uint8_t *data, uint3
         if (mid == 0x003eu) __atomic_store_n(reinterpret_cast<volatile uint8_t *>(&gWifiCalDoneInd), 1u, __ATOMIC_RELEASE);
         if (mid == 0x0021u) __atomic_store_n(reinterpret_cast<volatile uint8_t *>(&gWifiFwReadyInd), 1u, __ATOMIC_RELEASE);
     }
-    if (gQmiCount < kQmiRingCap) {
+    if (gQmiRing && gQmiCount < kQmiRingCap) {
         QmiRxSlot &s = gQmiRing[(gQmiHead + gQmiCount) & (kQmiRingCap - 1u)];
         s.generation = generation;
         s.srcNode = srcNode; s.srcPort = srcPort;
@@ -326,7 +326,7 @@ struct QmiReader {
 
     bool pop(const OpdWlfwEndpoint &peer) {
         IOSimpleLockLock(gQmiLock);
-        const bool has = gQmiCount != 0;
+        const bool has = (gQmiRing != nullptr) && (gQmiCount != 0);
         if (has) {
             *slot = gQmiRing[gQmiHead];
             gQmiHead = (gQmiHead + 1u) & (kQmiRingCap - 1u);
@@ -3382,6 +3382,8 @@ extern "C" void opd2515_stage6_init(void) {
     static bool sInit = false;
     if (sInit) return;
     sInit = true;
+    gQmiRing = static_cast<QmiRxSlot *>(IOMallocData(sizeof(QmiRxSlot) * kQmiRingCap));
+    if (gQmiRing) memset(gQmiRing, 0, sizeof(QmiRxSlot) * kQmiRingCap);
     gQmiLock = IOSimpleLockAlloc();
     gWifiMissionLock = IOLockAlloc();
     sm8845_usbcon_register_cmd(cmdS6);

@@ -2461,7 +2461,7 @@ static bool policyTableLba (const char *window, uint64_t tableBytes, uint64_t *l
 static bool readPolicyTable (const char *window, uint8_t *table, uint64_t tableBytes)
 {
   uint64_t lba = 0, done = 0;
-  if (!policyTableLba (window, tableBytes, &lba)) return false;
+  if (!ensureRootScratch () || !policyTableLba (window, tableBytes, &lba)) return false;
   while (done < tableBytes) {
     uint64_t left = tableBytes - done;
     uint32_t blocks = static_cast<uint32_t> (left >= kDataMax ? kDataMax / 4096 : (left + 4095) / 4096);
@@ -2612,7 +2612,7 @@ bool NativeUfsBlock::configureCachedTable (const uint8_t *manifest, uint64_t has
   gRootDiagnostic.stage = "policy table object read";
   uint8_t *pageHashes = reinterpret_cast<uint8_t *> (tableHashStorage);
   uint8_t digest[32];
-  if (!hashPolicyTable (lba, hashBytes, gScratch, pageHashes, nullptr, digest)) return false;
+  if (!ensureRootScratch () || !hashPolicyTable (lba, hashBytes, gScratch, pageHashes, nullptr, digest)) return false;
   gRootDiagnostic.stage = "owner signature and hash table";
   if (!vrootSame (digest, header + 88, 32)) {
     gRootDiagnostic.verify = VR_HASH_TABLE;

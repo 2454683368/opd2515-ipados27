@@ -299,7 +299,6 @@ struct VideoPlatform {
 };
 
 static VideoPlatform gV = {};
-static uint8_t gLoadChunk[65536];
 
 static uint32_t vpuReadCb(void *, uint32_t off) { return mmioRd32(gV.vpu.va, off); }
 static void vpuWriteCb(void *, uint32_t off, uint32_t val) { mmioWr32(gV.vpu.va, off, val); }
@@ -568,6 +567,11 @@ static int opLoadFirmware(void *) {
         if (!carve.open(kCarveoutPhys, kCarveoutSize, kIOMapWriteCombineCache)) {
             ok = false; native_video_stats[10] = -303;
         } else {
+            constexpr size_t kLoadChunkBytes = 65536u;
+            uint8_t *loadChunk = static_cast<uint8_t *>(IOMallocData(kLoadChunkBytes));
+            if (!loadChunk) {
+                ok = false; native_video_stats[10] = -303;
+            }
             for (unsigned i = 0; i < mdt->count && ok; ++i) {
                 const QcomMdtSegment &s = mdt->segment[i];
                 if (!s.load || s.memory_size == 0) continue;
@@ -575,10 +579,10 @@ static int opLoadFirmware(void *) {
                 if (qcom_mdt_place(mdt, i, kCarveoutPhys, kCarveoutSize, &rel) != QcomMdtOk) { ok = false; break; }
                 uint64_t done = 0;
                 while (done < s.file_size) {
-                    const size_t chunk = ((s.file_size - done) > sizeof(gLoadChunk))
-                                         ? sizeof(gLoadChunk) : static_cast<size_t>(s.file_size - done);
-                    if (opd2515_vfs_fw_read(fwH, s.file_offset + done, gLoadChunk, chunk) != 0) { ok = false; break; }
-                    memcpy(const_cast<uint8_t *>(carve.va) + rel + done, gLoadChunk, chunk);
+                    const size_t chunk = ((s.file_size - done) > kLoadChunkBytes)
+                                         ? kLoadChunkBytes : static_cast<size_t>(s.file_size - done);
+                    if (opd2515_vfs_fw_read(fwH, s.file_offset + done, loadChunk, chunk) != 0) { ok = false; break; }
+                    memcpy(const_cast<uint8_t *>(carve.va) + rel + done, loadChunk, chunk);
                     done += chunk;
                 }
                 if (ok && s.memory_size > s.file_size) {
@@ -586,6 +590,7 @@ static int opLoadFirmware(void *) {
                            static_cast<size_t>(s.memory_size - s.file_size));
                 }
             }
+            if (loadChunk) IOFreeData(loadChunk, kLoadChunkBytes);
             __asm__ volatile("dsb sy" ::: "memory");
             carve.close();
         }

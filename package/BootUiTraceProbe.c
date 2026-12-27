@@ -53,11 +53,11 @@ static struct bt_entry samples[BT_MAX_THREADS];
 extern uint64_t recount_thread_time_mach(struct thread *thread);
 static uint64_t sample_tid[BT_MAX_THREADS],sample_cpu[BT_MAX_THREADS];static uint32_t sample_cs[BT_MAX_THREADS];
 struct bt_prev {uint64_t tid,at,cpu;uint32_t cs;};
-#define BT_HOT 4
+#define BT_HOT 2
 #define BT_HOT_MIN_RATE 50
 #define BT_HOT_FRAMES 18
 #define BT_KFRAMES 12
-#define BT_CPU 4
+#define BT_CPU 2
 struct bt_hotrow {unsigned rate,cpu;char role;int peer;uint64_t tid,pc,lr,frames[BT_HOT_FRAMES],kernel[BT_KFRAMES];unsigned state,hint;int pri;uint64_t event,trap,args[3];};
 static uint64_t sample_k[BT_MAX_THREADS][BT_KFRAMES],sample_event[BT_MAX_THREADS];
 static unsigned sample_state[BT_MAX_THREADS],sample_hint[BT_MAX_THREADS];static int sample_pri[BT_MAX_THREADS];
@@ -83,7 +83,7 @@ static struct bt_prev hot_prev[BT_ROLES][BT_MAX_THREADS];
 static struct bt_hotrow hot_draft[BT_ROLES][BT_HOT],hot_published[BT_ROLES][BT_HOT];
 // Threads inside a Mach trap other than mach_msg (vm_deallocate, semaphore_wait): kept apart from the hot ones so a busy role cannot crowd
 // them out (int-235: four work-queue threads took every hot slot of backboardd while its render thread sat in vm_deallocate).
-#define BT_TRAPPED 3
+#define BT_TRAPPED 1
 static struct bt_hotrow trap_draft[BT_ROLES][BT_TRAPPED],trap_published[BT_ROLES][BT_TRAPPED];
 static struct bt_hotrow cpu_draft[BT_ROLES][BT_CPU],cpu_published[BT_ROLES][BT_CPU];
 static struct bt_groups draft,published;
@@ -537,7 +537,7 @@ static int cs_ptime_one(proc_t p,void *arg) {
 // pageout thread takes it. A kernel without VM block hints (BT_STUCK_VM 0) has neither the VM waits nor the object rows.
 // boot_stuck_scan(seconds) is called once per log round.
 #define BT_STUCK 6
-#define BT_STUCK_SEEN 512
+#define BT_STUCK_SEEN 64
 #define BT_STUCK_PROBE 8
 #define BT_STUCK_FRAMES 24
 struct bt_stuck {int pid;char name[20];uint64_t tid,event,kernel[BT_STUCK_FRAMES];unsigned hint,seconds,state,kind;
@@ -730,7 +730,7 @@ unsigned boot_stuck_rows(char rows[][120],unsigned max) {
 // Busiest kernel threads: CPU time each kernel_task thread used since the last scan, the top BT_KCPU by time, as
 // "name(or tid) ms" over the interval. macOS run47: top showed kernel_task at 178 % of a CPU on an idle desktop.
 #define BT_KCPU 8
-#define BT_KCPU_SEEN 1024
+#define BT_KCPU_SEEN 128
 struct bt_kcpu {uint64_t tid,used;char name[28];};
 static struct bt_kcpu kcpu_published[BT_KCPU];
 static unsigned kcpu_published_count,kcpu_interval,kcpu_total_ms;

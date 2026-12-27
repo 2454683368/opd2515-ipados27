@@ -101,17 +101,25 @@ struct Note {   /* what the event thread hands to the sink */
     uint32_t event;
 };
 
-Media gTable[MaxSessions];
+Media *gTable[MaxSessions];
 uint32_t gNextId = 1;
-Note gRing[RingSize];
+Note *gRing;
 uint32_t gHead, gTail;          /* under the device's lock */
 bool gThreadStarted;
 void (*gSink[IrisMediaDevices])(void *, const uint8_t *, uint32_t);
 void *gSinkContext[IrisMediaDevices];
 
 IOLock *lock() { return QcomIrisDeviceLock(); }
+bool ensureRing() {
+    if (gRing) return true;
+    auto *buf = static_cast<Note *>(IOMallocData(sizeof(Note) * RingSize));
+    if (!buf) return false;
+    memset(buf, 0, sizeof(Note) * RingSize);
+    gRing = buf;
+    return true;
+}
 Media *find(uint32_t id) {
-    for (Media &m : gTable) if (m.used && m.id == id) return &m;
+    for (Media *m : gTable) if (m && m->used && m->id == id) return m;
     return nullptr;
 }
 Media *ofIris(struct qcom_iris_session *is) {
@@ -129,7 +137,7 @@ void cacheSync(IOMemoryDescriptor *memory, uint64_t length) {
 
 /* The lock held: a note for the event thread. A full ring drops the note and fails the session, which the client then closes. */
 void note(const Note &n) {
-    if (gHead - gTail >= RingSize) {
+    if (!ensureRing() || gHead - gTail >= RingSize) {
         Media *m = find(n.session);
         if (m) m->failed = true;
         iris_media_stats[6] = iris_media_stats[6] + 1;
@@ -157,7 +165,7 @@ void eventThread(void *, wait_result_t) {
     IOLock *l = lock();
     IOLockLock(l);
     for (;;) {
-        while (gHead == gTail) IOLockSleep(l, &gRing, THREAD_UNINT);
+        while (gHead == gTail || !gRing) IOLockSleep(l, &gRing, THREAD_UNINT);
         const Note n = gRing[gTail++ % RingSize];
         const unsigned dev = n.device < IrisMediaDevices ? n.device : 0u;
         void (*sink)(void *, const uint8_t *, uint32_t) = gSink[dev];
@@ -648,8 +656,25 @@ void iris_media_set_sink(unsigned device, void (*sink)(void *, const uint8_t *, 
 int iris_media_open(unsigned device, uint32_t *session) {
     if (!iris_media_is_up(device) || !session) return Enodev;
     IOLockLock(lock());
+    if (!ensureRing()) {
+        IOLockUnlock(lock());
+        return Enomem;
+    }
     Media *m = nullptr;
-    for (Media &candidate : gTable) if (!candidate.used) { m = &candidate; break; }
+    bool oom = false;
+    for (Media *&slot : gTable) {
+        if (slot && !slot->used) { m = slot; break; }
+    }
+    if (!m) {
+        for (Media *&slot : gTable) {
+            if (!slot) {
+                slot = IOMallocType(Media);
+                if (!slot) oom = true;
+                m = slot;
+                break;
+            }
+        }
+    }
     if (m) {
         memset(m, 0, sizeof *m);
         m->used = true;
@@ -661,7 +686,7 @@ int iris_media_open(unsigned device, uint32_t *session) {
         iris_media_stats[0] = iris_media_stats[0] + 1;
     }
     IOLockUnlock(lock());
-    return m ? 0 : Ebusy;
+    return m ? 0 : (oom ? Enomem : Ebusy);
 }
 
 int iris_media_close(unsigned device, uint32_t session) {

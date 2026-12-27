@@ -145,7 +145,7 @@ static Opd2515HwMonRegistry    gRegistry = {};
 
 // Static BSS scratch buffers (serialized by gHwMonLock) to stay well under Gate A 512 B stack limit.
 static Opd2515CoreTelemetryV1  gCoreBuf = {};
-static Opd2515SubsysSnapshotV1 gSnapBuf = {};
+static Opd2515SubsysSnapshotV1 *gSnapBuf = nullptr;
 static Opd2515WifiStatus       gWifiStBuf = {};
 static opd_awdl_status         gAwdlStBuf = {};
 static Opd2515CoreTelemetryV1  gHealthCore = {};
@@ -650,7 +650,7 @@ static void fillCoreLocked(Opd2515CoreTelemetryV1 *out, int forceTsens) {
     }
     out->smmuErrCount = errCnt;
     out->subsysCount  = gRegistry.count;
-    out->subsysFaultMask = gSnapBuf.faultMask;
+    out->subsysFaultMask = gSnapBuf ? gSnapBuf->faultMask : 0u;
 }
 
 // ----------------------------------------------------------------------------
@@ -667,10 +667,10 @@ static int sysctlTelemetry(struct sysctl_oid *, void *, int, struct sysctl_req *
 }
 
 static int sysctlSubsystems(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
-    if (!gHwMonLock) return ENXIO;
+    if (!gHwMonLock || !gSnapBuf) return ENXIO;
     IOLockLock(gHwMonLock);
-    opd_hwmon_reg_snapshot(&gRegistry, hwmonNowMs(), &gSnapBuf);
-    int err = SYSCTL_OUT(req, &gSnapBuf, sizeof(gSnapBuf));
+    opd_hwmon_reg_snapshot(&gRegistry, hwmonNowMs(), gSnapBuf);
+    int err = SYSCTL_OUT(req, gSnapBuf, sizeof(*gSnapBuf));
     IOLockUnlock(gHwMonLock);
     return err;
 }
@@ -1281,6 +1281,8 @@ extern "C" void opd2515_hwmon_init(void) {
     gHwMonInited = true;
     gHwMonLock = IOLockAlloc();
     if (!gHwMonLock) return;
+    gSnapBuf = static_cast<Opd2515SubsysSnapshotV1 *>(IOMallocData(sizeof(Opd2515SubsysSnapshotV1)));
+    if (gSnapBuf) memset(gSnapBuf, 0, sizeof(*gSnapBuf));
     // Allocate once before publishing the OIDs. Failure only disables idle status.
     gIdleStatusLock = IOLockAlloc();
     IOLockLock(gHwMonLock);
@@ -1322,25 +1324,34 @@ void opd2515_hwmon_dump_build_id(void) {
 extern "C" __attribute__((noinline))
 void opd2515_hwmon_dump_health(void) {
     if (!gHwMonLock) return;
+    auto *snap = static_cast<Opd2515SubsysSnapshotV1 *>(IOMallocData(sizeof(Opd2515SubsysSnapshotV1)));
+    if (!snap) return;
+    memset(snap, 0, sizeof(*snap));
     opd2515_hwmon_dump_build_id();
     IOLockLock(gHwMonLock);
-    opd_hwmon_reg_snapshot(&gRegistry, hwmonNowMs(), &gSnapBuf);
+    opd_hwmon_reg_snapshot(&gRegistry, hwmonNowMs(), snap);
+    if (gSnapBuf) *gSnapBuf = *snap;
     fillCoreLocked(&gHealthCore, 1);
+    const uint64_t uptimeMs = gHealthCore.uptimeMs;
+    const uint32_t subsysCount = gHealthCore.subsysCount;
+    const uint32_t smmuErrCount = gHealthCore.smmuErrCount;
+    uint32_t cbFsr[7];
+    for (unsigned i = 0u; i < 7u; ++i) cbFsr[i] = gHealthCore.smmuCbFsr[i];
     IOLockUnlock(gHwMonLock);
 
     static const char *const kHealthNames[] = { "OK", "WARN", "FAULT", "SLEEP", "OFF" };
     sm8845_usbcon_printf(
         "\r\n[sys] health: uptime=%llums subsys=%u fault_mask=0x%x smmu_err=%u "
         "cb=[0:0x%x 3:0x%x 7:0x%x 8:0x%x 9:0x%x 78:0x%x 79:0x%x]\r\n",
-        (unsigned long long)gHealthCore.uptimeMs,
-        gHealthCore.subsysCount, gSnapBuf.faultMask, gHealthCore.smmuErrCount,
-        gHealthCore.smmuCbFsr[0], gHealthCore.smmuCbFsr[1], gHealthCore.smmuCbFsr[2],
-        gHealthCore.smmuCbFsr[3], gHealthCore.smmuCbFsr[4], gHealthCore.smmuCbFsr[5],
-        gHealthCore.smmuCbFsr[6]);
-    for (uint32_t i = 0u; i < gSnapBuf.count; ++i) {
-        const Opd2515SubsysEntryV1 *e = &gSnapBuf.entries[i];
-        const char *hn = (e->health <= OPD_SUBSYS_HEALTH_OFF) ? kHealthNames[e->health] : "?";
+        (unsigned long long)uptimeMs,
+        subsysCount, snap->faultMask, smmuErrCount,
+        cbFsr[0], cbFsr[1], cbFsr[2], cbFsr[3], cbFsr[4], cbFsr[5], cbFsr[6]);
+    for (uint32_t i = 0u; i < snap->count; ++i) {
+        const Opd2515SubsysEntryV1 *e = &snap->entries[i];
+        const uint32_t h = e->health;
+        const char *hn = (h <= OPD_SUBSYS_HEALTH_OFF) ? kHealthNames[h] : "?";
         sm8845_usbcon_printf("  [%02u] %-10s %-5s cb=%-2d fsr=0x%-8x %s\r\n",
                              i, e->id, hn, e->smmuCb, e->smmuFsr, e->summary);
     }
+    IOFreeData(snap, sizeof(Opd2515SubsysSnapshotV1));
 }

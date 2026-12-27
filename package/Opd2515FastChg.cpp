@@ -382,7 +382,7 @@ void pumpWait(uint32_t ms) {
     gPumpIrq.look = thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT;
 }
 
-constexpr uint32_t kTraceCap = 8192u;
+constexpr uint32_t kTraceCap = 2048u;
 
 struct FastChgState {
     IOLock *lock = nullptr;

@@ -24,7 +24,23 @@ struct RootLayout {
   uint32_t ext4Blocks;                    // s_blocks_count_lo at byte 1028
 };
 
+#if defined(KERNEL) || defined(XNU_KERNEL_PRIVATE)
+static uint8_t *gScratch = nullptr;
+static inline bool ensureRootScratch ()
+{
+  uint8_t *cur = __atomic_load_n (&gScratch, __ATOMIC_ACQUIRE);
+  if (cur) return true;
+  uint8_t *buf = static_cast<uint8_t *> (IOMallocData (kDataMax));
+  if (!buf) return false;
+  if (!__atomic_compare_exchange_n (&gScratch, &cur, buf, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    IOFreeData (buf, kDataMax);
+  }
+  return true;
+}
+#else
 static uint8_t gScratch[kDataMax];
+static inline bool ensureRootScratch () { return true; }
+#endif
 
 static uint32_t le32 (const uint8_t *at)
 {
@@ -62,6 +78,10 @@ static bool findRootLayout (RootLayout *layout, const char **why)
 {
   gRootDiagnostic.stage = "GPT header";
   bzero (layout, sizeof (*layout));
+  if (!ensureRootScratch ()) {
+    *why = "scratch alloc";
+    return false;
+  }
   if (hostRead4k (0, 1, 1, gScratch) != kIOReturnSuccess) {
     *why = "GPT header read";
     return false;
