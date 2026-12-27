@@ -35,7 +35,7 @@ void opd2515_audio_push_mic(const int16_t *samples, uint32_t count);
 void opd2515_audio_get_hwmon(uint32_t *outClients, uint32_t *outRunning,
                              uint32_t *outSpk, uint32_t *outMic,
                              uint32_t *outRate, uint32_t *outBad);
-const char *sheng_audio_diag(void);
+const ShengAudioDiag *sheng_audio_diag(void);
 }
 
 namespace {
@@ -280,16 +280,15 @@ void opd2515_audio_get_hwmon(uint32_t *outClients, uint32_t *outRunning,
     if (outBad)     *outBad     = __atomic_load_n(&gBadFrames, __ATOMIC_RELAXED);
 }
 
-const char *sheng_audio_diag(void) {
-    static char diag[160];
-    snprintf(diag, sizeof(diag), "opd2515-audio27 run=%u/%u dp=%u spk=%u mic=%u bad=%u",
-             __atomic_load_n(&gOutRunning, __ATOMIC_RELAXED),
-             __atomic_load_n(&gInRunning, __ATOMIC_RELAXED),
-             __atomic_load_n(&gDpPresent, __ATOMIC_RELAXED),
-             __atomic_load_n(&gSpkFrames, __ATOMIC_RELAXED),
-             __atomic_load_n(&gMicFrames, __ATOMIC_RELAXED),
-             __atomic_load_n(&gBadFrames, __ATOMIC_RELAXED));
-    return diag;
+const ShengAudioDiag *sheng_audio_diag(void) {
+    static ShengAudioDiag diag = {};
+    diag.frames_total = __atomic_load_n(&gSpkFrames, __ATOMIC_RELAXED);
+    diag.io_frames = __atomic_load_n(&gMicFrames, __ATOMIC_RELAXED);
+    diag.writes = __atomic_load_n(&gOutRunning, __ATOMIC_RELAXED);
+    diag.loads = __atomic_load_n(&gInRunning, __ATOMIC_RELAXED);
+    diag.in_misses = __atomic_load_n(&gBadFrames, __ATOMIC_RELAXED);
+    diag.host_clock = kRate;
+    return &diag;
 }
 
 void opd2515_audio_init(void) {
