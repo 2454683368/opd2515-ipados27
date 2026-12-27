@@ -239,6 +239,9 @@ AGXAccelerator::start(IOService * provider)
 	}
 	setProperty("NativeAdrenoRenderServer", kRenderServer);
 	setProperty("model", "Qualcomm Adreno 829");
+#if !defined(XNU_TARGET_OS_OSX) || !XNU_TARGET_OS_OSX
+	setProperty("NativeSandboxGrantProcess", "*");
+#endif
 	plugin = OSDynamicCast(OSString, getProperty("MetalPluginName"));
 	pluginClass = OSDynamicCast(OSString, getProperty("MetalPluginClassName"));
 	registerService();
