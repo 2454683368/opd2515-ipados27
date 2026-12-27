@@ -1,0 +1,14 @@
+# OPD2515 is SM8845P and supplies its own Adreno 829 driver (embedded under Adreno740);
+# AdrenoMetal only needs Adreno740/NativeAdrenoABI.h and AdrenoPM4, never Sm8550Platform.
+diff --git a/components.toml b/components.toml
+--- a/components.toml
++++ b/components.toml
+@@ -89,7 +89,7 @@ hardware = ["Adreno 740", "SM8550"]
+ os_abi = ["ipados-17.7.11-21H461"]
+ board_dependencies = ["ZAP firmware", "GPU power policy", "reserved memory"]
+ verified_devices = ["sheng"]
+-dependencies = ["Sm8550Platform", "AdrenoPM4", "AdrenoFirmware", "ArmSmmu4K"]
++dependencies = ["AdrenoPM4", "AdrenoFirmware", "ArmSmmu4K"]
+ source_files = ["NativeAdrenoService.cpp"]
+ runtime_identifiers = ["NativeAdreno", "NativeAdrenoService.cpp", "org.blu-sharky.NativeAdreno", "NativeAdrenoGpuService", "NativeAdrenoSmmuService", "NativeAdrenoGmuService"]
+ build_stage = "kernel"
