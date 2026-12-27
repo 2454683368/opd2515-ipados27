@@ -119,6 +119,10 @@
             status = "disabled";
         };
 
+        // Omit `interrupts` from the exported ADT node (matching sm8475.dtsi / sm8550.dtsi):
+        // devicetree.py emits `phandle` rather than `AAPL,phandle`, so an exported `interrupts`
+        // property causes XNU's IODTFindInterruptParent() to return NULL and data-abort in
+        // IODTGetICellCounts() during InitIOKit().
         ufs: ufshc@1d84000 {
             compatible = "qcom,sm8845-ufshc", "qcom,ufshc";
             unixnu,adt-name = "ufshc";
@@ -127,7 +131,6 @@
                   <0 0x1da5000 0 0x2000>,
                   <0 0x1da4000 0 0x10>;
             reg-names = "ufs_mem", "ice", "mcq_sqd", "mcq_vs";
-            interrupts = <0 265 4>;
             status = "disabled";
         };
 
