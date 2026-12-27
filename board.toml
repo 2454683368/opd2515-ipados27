@@ -171,7 +171,7 @@ kernel_args = [
   "fb-gpu=1", "fb-bgra=1", "tu-cb=0", "gpu-addon=1", "gpuprobe=199", "backlight=1",
   "offline-key-events=1", "aks=1", "aks-sls=3",
   "usbcon=1", "opd-stage7=2", "opd-fastchg=61", "platform-sleep=1",
-  "wifi=1", "awdl=1", "bluetooth=1", "audio=5", "vt-paravirt=1",
+  "rproc=3", "awdl=1", "bt=1", "vt-paravirt=1",
   "ios-auth-compat=1", "ios-store-compat=1", "music-bridge=1",
   "offline-hid-input=1", "offline-hid-home=1",
   "touchprobe=2", "touchspi=20", "touch-hid=1", "buttons=1", "opd-dynvol=1",
@@ -249,7 +249,7 @@ artwork-display-gamut = "sRGB"
 
 [adt.product.u32]
 thin-bezel = 1
-display-corner-radius = 42
+display-corner-radius = 72
 builtin-battery = 1
 
 [adt.buttons.string]

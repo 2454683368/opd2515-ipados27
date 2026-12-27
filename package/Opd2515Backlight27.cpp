@@ -22,6 +22,7 @@ void opd2515_backlight_publish(int pct);
 void opd2515_backlight27_probe(void);
 void opd2515_backlight_set_screen_off(int off);
 int opd2515_backlight27_is_active(void);
+uint32_t opd2515_backlight27_requests(void);
 void opd2515_buttons_set_screen_off(int off, const char *reason);
 extern volatile uint32_t native_legacy_panel_off;
 }
@@ -33,6 +34,7 @@ IOLock *gLock;
 thread_call_t gScreenCall;
 volatile int32_t gPendingOff = -1;
 int gLastPct = 55;
+uint32_t gRequests = 0;
 uint64_t gManualOffUntil = 0;
 
 void screenTransitionWork(thread_call_param_t, thread_call_param_t) {
@@ -67,6 +69,13 @@ bool range(OSDictionary *d, const char *key, uint32_t low, uint32_t high, uint32
                     number(r, "value", value) && d->setObject(key, r);
     OSSafeReleaseNULL(r);
     return ok;
+}
+
+// Accept both direct setters and IODisplay parameter dictionaries.
+OSNumber *parameter(OSDictionary *d, const char *key) {
+    OSObject *item = d->getObject(key);
+    if (auto *rangeDict = OSDynamicCast(OSDictionary, item)) item = rangeDict->getObject("value");
+    return OSDynamicCast(OSNumber, item);
 }
 
 bool publish(IOService *service, int pct) {
@@ -118,11 +127,19 @@ public:
     IOReturn setProperties(OSObject *obj) override {
         OSDictionary *d = OSDynamicCast(OSDictionary, obj);
         if (!d) return kIOReturnBadArgument;
-        OSNumber *n = OSDynamicCast(OSNumber, d->getObject("brightness-nits"));
-        OSNumber *level = OSDynamicCast(OSNumber, d->getObject("brightness"));
-        if (!n && !level) return kIOReturnSuccess;
-        const int32_t raw = static_cast<int32_t>((n ? n : level)->unsigned32BitValue());
-        const int pct = raw <= 0 ? 0 : static_cast<int>(n ? pctFromFixedNits(raw) : pctFromSlider(raw));
+        if (auto *params = OSDynamicCast(OSDictionary, d->getObject("IODisplayParameters"))) d = params;
+        OSNumber *n = parameter(d, "brightness-nits");
+        OSNumber *level = parameter(d, "brightness");
+        OSNumber *milli = parameter(d, "BrightnessMilliNits");
+        if (!n && !level && !milli) return kIOReturnSuccess;
+        const uint32_t value = (n ? n : level ? level : milli)->unsigned32BitValue();
+        const int32_t signedValue = static_cast<int32_t>(value);
+        // Preserve signed 16.16 blanking requests. A zero milli-nits slider
+        // value is the SDR minimum, not a request to power off the panel.
+        const int pct = ((n || level) && signedValue <= 0) ? 0 : static_cast<int>(
+            n ? pctFromFixedNits(signedValue) :
+            level ? pctFromSlider(value) : pctFromMilliNits(value));
+        __atomic_add_fetch(&gRequests, 1u, __ATOMIC_RELAXED);
         IOLockLock(gLock);
         bool enterWork = false;
         if (pct == 0) {
@@ -145,6 +162,8 @@ public:
                 } else {
                     gPendingOff = -1;
                     opd2515_dpu_set_backlight(pct);
+                    // Keep synchronous reads consistent while the DMA worker coalesces a drag.
+                    if (opd2515_dpu_get_backlight_pct() == pct) publish(this, pct);
                 }
             }
         }
@@ -172,7 +191,10 @@ extern "C" void opd2515_backlight_publish(int pct) {
     if (!gLock) return;
     IOLockLock(gLock);
     if (gService && !__atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) &&
-        pct == opd2515_dpu_get_backlight_pct()) publish(gService, pct);
+        pct == opd2515_dpu_get_backlight_pct() && pct > 0 && gPendingOff != 1) {
+        gLastPct = pct;
+        publish(gService, pct);
+    }
     IOLockUnlock(gLock);
 }
 
@@ -195,6 +217,10 @@ extern "C" void opd2515_backlight_set_screen_off(int off) {
     opd2515_dpu_set_backlight(targetPct);
     if (gService) publish(gService, targetPct);
     IOLockUnlock(gLock);
+}
+
+extern "C" uint32_t opd2515_backlight27_requests(void) {
+    return __atomic_load_n(&gRequests, __ATOMIC_RELAXED);
 }
 
 extern "C" int opd2515_backlight27_is_active(void) {
@@ -226,7 +252,7 @@ extern "C" void opd2515_backlight27_probe(void) {
     bool attached = false, started = false;
     if (bl && bl->init() && (attached = bl->attach(provider)) &&
         (started = bl->start(provider)) && bl->configure(base)) {
-        gService = bl; // Boot lifetime, like the built-in panel.
+        __atomic_store_n(&gService, static_cast<IOService *>(bl), __ATOMIC_RELEASE); // Boot lifetime, like the built-in panel.
         bl->registerService();
         IOLog("OPD2515: Backlight27 registered (pct=%d)\n", gLastPct);
         return;

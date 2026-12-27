@@ -45,3 +45,5 @@ opd2515-auth-music-runtime-mount.patch
 apple-auth-store-inject.patch
 csops-entitlements-teamid.patch
 vm-apple-protect-decrypt-err.patch
+opd2515-high-memory-zone-va.patch
+opd2515-ui-exit-status.patch

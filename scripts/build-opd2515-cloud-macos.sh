@@ -193,6 +193,8 @@ def seg_map(fo):
 ksegs = seg_map(kfo)
 kc_va, kc_sz = outer["__DATA"]
 kd_va, kd_sz = ksegs["__DATA"]
+if kd_sz > 1952 * 1024:
+    raise SystemExit(f"FATAL: kernel __DATA {kd_sz} bytes exceeds 1952 KiB")
 pd_va, pd_sz = ksegs["__PRELINK_DATA"]
 kext_data = []
 for fn, fo in filesets:

@@ -56,6 +56,8 @@ static_assert(sizeof(apple80211req_awdl) == 40 && __builtin_offsetof(apple80211r
 
 IOLock *gAwdlLock = nullptr;
 bool gAwdlStarted = false;
+bool gAwdlClaimed = false;
+uint64_t gPendingP2pFlags = 0;
 sheng_awdl_ioctl_state *gAwdlState = nullptr;
 // Lock ordering: gAwdlNodeLock may be taken while gAwdlLock is held, never reverse;
 // NEVER hold either lock across ifnet_notice_node_presence/absence().
@@ -498,7 +500,7 @@ int awdlKernelRequest(unsigned long cmd, void *rq, void *data, uint32_t length) 
 }
 
 IOReturn awdlSleepInterest(void *, void *, natural_t message, IOService *, void *, vm_size_t) {
-    if (!gAwdlStarted || !gAwdlLock || !gAwdlState) return kIOReturnSuccess;
+    if (!__atomic_load_n(&gAwdlStarted, __ATOMIC_ACQUIRE) || !gAwdlLock || !gAwdlState) return kIOReturnSuccess;
     if (message == kIOMessageSystemWillSleep) {
         opd2515_wifi_awdl_sleep_quiesce();
     } else if (message == kIOMessageSystemHasPoweredOn || message == kIOMessageSystemWillNotSleep) {
@@ -512,7 +514,7 @@ IOReturn awdlSleepInterest(void *, void *, natural_t message, IOService *, void 
 }  // namespace
 
 extern "C" void opd2515_wifi_awdl_sleep_quiesce(void) {
-    if (!gAwdlStarted || !gAwdlLock || !gAwdlState) return;
+    if (!__atomic_load_n(&gAwdlStarted, __ATOMIC_ACQUIRE) || !gAwdlLock || !gAwdlState) return;
     IOLockLock(gAwdlLock);
     sheng_awdl_handle_sleep(gAwdlState, &kAwdlOps);
     IOLockUnlock(gAwdlLock);
@@ -526,7 +528,7 @@ extern "C" void opd2515_wifi_awdl_sleep_quiesce(void) {
 }
 
 extern "C" void opd2515_wifi_awdl_radio_power(int on) {
-    if (!gAwdlStarted || !gAwdlLock || !gAwdlState) return;
+    if (!__atomic_load_n(&gAwdlStarted, __ATOMIC_ACQUIRE) || !gAwdlLock || !gAwdlState) return;
     IOLockLock(gAwdlLock);
     sheng_awdl_handle_radio_power(gAwdlState, &kAwdlOps, on);
     IOLockUnlock(gAwdlLock);
@@ -550,21 +552,30 @@ extern "C" void opd2515_wifi_awdl_on_mac_changed(const uint8_t mac[6]) {
     opd2515_wifi_awdl_set_mac(mac);
 }
 
+extern "C" void opd2515_wifi_awdl_options(uint64_t flags) {
+    __atomic_store_n(&gPendingP2pFlags, flags, __ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&gAwdlStarted, __ATOMIC_SEQ_CST)) return;
+    IOLockLock(gAwdlLock);
+    gAwdlState->p2p_options_flags = __atomic_load_n(&gPendingP2pFlags, __ATOMIC_SEQ_CST);
+    IOLockUnlock(gAwdlLock);
+}
+
 extern "C" void opd2515_wifi_awdl_dump_stats(void) {
     sm8845_usbcon_printf(
         "[awdl-k] started=%u tx=%u(drop=%u) rx=%u(drop=%u) afRx=%u(drop=%u) ifnet=%p\r\n",
-        gAwdlStarted ? 1u : 0u, gAwdlTxCount, gAwdlTxDrop, gAwdlRxCount, gAwdlRxDrop,
+        __atomic_load_n(&gAwdlStarted, __ATOMIC_ACQUIRE) ? 1u : 0u, gAwdlTxCount, gAwdlTxDrop, gAwdlRxCount, gAwdlRxDrop,
         gAwdlAfRxCount, gAwdlAfRxDrop, opd2515_ethernet_awdl_ifnet());
 }
 
 extern "C" void opd2515_wifi_awdl_start(const uint8_t primary_mac[6]) {
     unsigned enabled = 0u;
     if (!PE_parse_boot_argn("awdl", &enabled, sizeof(enabled)) || enabled != 1u) return;
-    if (gAwdlStarted || !primary_mac) return;
+    if (!primary_mac || __atomic_exchange_n(&gAwdlClaimed, true, __ATOMIC_ACQ_REL)) return;
 
     gAwdlLock = IOLockAlloc();
     if (!gAwdlLock) {
         sm8845_usbcon_printf("[awdl-k] lock allocation failed\r\n");
+        __atomic_store_n(&gAwdlClaimed, false, __ATOMIC_RELEASE);
         return;
     }
     gAwdlState = static_cast<sheng_awdl_ioctl_state *>(IOMallocData(sizeof(*gAwdlState)));
@@ -572,6 +583,7 @@ extern "C" void opd2515_wifi_awdl_start(const uint8_t primary_mac[6]) {
         IOLockFree(gAwdlLock);
         gAwdlLock = nullptr;
         sm8845_usbcon_printf("[awdl-k] state allocation failed\r\n");
+        __atomic_store_n(&gAwdlClaimed, false, __ATOMIC_RELEASE);
         return;
     }
     sheng_awdl_state_init(gAwdlState, primary_mac);
@@ -590,7 +602,6 @@ extern "C" void opd2515_wifi_awdl_start(const uint8_t primary_mac[6]) {
         memcpy(gAwdlState->mac, ethMac, 6u);
     }
 
-    opd2515_wifi_awdl_set_events(&kAwdlDriverEvents);
     if (!opd2515_ethernet_awdl_attach(awdlOutput, awdlIoctlRequest, awdlKernelRequest)) {
         if (gAwdlNodes) IOFreeData(gAwdlNodes, sizeof(*gAwdlNodes));
         if (gAwdlNodeLock) IOLockFree(gAwdlNodeLock);
@@ -601,9 +612,17 @@ extern "C" void opd2515_wifi_awdl_start(const uint8_t primary_mac[6]) {
         IOLockFree(gAwdlLock);
         gAwdlLock = nullptr;
         sm8845_usbcon_printf("[awdl-k] awdl0 Opd2515Ethernet controller not ready\r\n");
+        __atomic_store_n(&gAwdlClaimed, false, __ATOMIC_RELEASE);
         return;
     }
-    gAwdlStarted = true;
+    opd2515_wifi_awdl_set_events(&kAwdlDriverEvents);
+    IOLockLock(gAwdlLock);
+    gAwdlState->p2p_options_flags = __atomic_load_n(&gPendingP2pFlags, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&gAwdlStarted, true, __ATOMIC_SEQ_CST);
+    // Catch a concurrent setter that finished just before publication.
+    // Setters observing true will serialize with us on gAwdlLock.
+    gAwdlState->p2p_options_flags = __atomic_load_n(&gPendingP2pFlags, __ATOMIC_SEQ_CST);
+    IOLockUnlock(gAwdlLock);
     if (IOService::getPMRootDomain()) {
         (void)registerSleepWakeInterest(awdlSleepInterest, nullptr, nullptr);
     }

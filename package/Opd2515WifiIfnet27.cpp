@@ -16,6 +16,12 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
+#include <IOKit/IOMemoryDescriptor.h>
+#include "Opd2515WifiScan.h"
+#include "Opd2515WifiAwdlIoucRing.h"
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <kern/clock.h>
+#include <kern/thread.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/c++/OSNumber.h>
@@ -68,11 +74,14 @@ OSDefineMetaClassAndStructors(IONetworkInterface, IOService)
 class IO80211Interface : public IONetworkInterface {
     OSDeclareDefaultStructors(IO80211Interface)
 public:
-    IOReturn newUserClient(task_t, void *, UInt32, OSDictionary *, IOUserClient **) override {
-        return kIOReturnUnsupported;
-    }
+    IOReturn newUserClient(task_t, void *, UInt32, OSDictionary *, IOUserClient **) override;
 };
 OSDefineMetaClassAndStructors(IO80211Interface, IONetworkInterface)
+
+class IO80211P2PInterface : public IO80211Interface {
+    OSDeclareDefaultStructors(IO80211P2PInterface)
+};
+OSDefineMetaClassAndStructors(IO80211P2PInterface, IO80211Interface)
 
 class IONetworkStackUserClient : public IOUserClient {
     OSDeclareDefaultStructors(IONetworkStackUserClient)
@@ -352,7 +361,7 @@ void publishWifiRegistry() {
 
 void publishAwdlRegistry() {
     if (gAwdl.published || !gController) return;
-    IO80211Interface *awdl = OSTypeAlloc(IO80211Interface);
+    IO80211P2PInterface *awdl = OSTypeAlloc(IO80211P2PInterface);
     if (!awdl || !awdl->init()) {
         OSSafeReleaseNULL(awdl);
         return;
@@ -378,6 +387,236 @@ void publishAwdlRegistry() {
 
 } // namespace
 
+// Only inline data is dispatched. Neither the pointer nor the kernel flag
+// supplied in the wire request is ever passed on to a driver.
+class IO80211APIUserClient : public IOUserClient {
+    OSDeclareDefaultStructors(IO80211APIUserClient)
+    struct Message {
+        uint32_t cmd, sent;
+        uint8_t payload[0x3c00];
+        opd2515_a80211::Apple80211Req request;
+    };
+    static_assert(sizeof(Message) == 0x3c30, "Apple80211 message layout");
+    bool peer = false;
+    bool closed = false, listening = false, hasWake = false;
+    IOBufferMemoryDescriptor *records = nullptr, *offsets = nullptr;
+    OSAsyncReference64 wake = {};
+    uint16_t sequence = 0;
+    IO80211APIUserClient *next = nullptr;
+    static IO80211APIUserClient *listeners;
+    static IOLock *eventLock;
+
+    void unlinkLocked() {
+        auto **slot = &listeners;
+        while (*slot && *slot != this) slot = &(*slot)->next;
+        if (*slot) *slot = next;
+        next = nullptr;
+        listening = false;
+    }
+
+    void stopEvents(bool closing) {
+        if (!peer || !eventLock) return;
+        OSAsyncReference64 old = {};
+        IOLockLock(eventLock);
+        if (closing) closed = true;
+        unlinkLocked();
+        const bool release = hasWake;
+        if (release) memcpy(old, wake, sizeof(old));
+        hasWake = false;
+        IOLockUnlock(eventLock);
+        if (release) releaseAsyncReference64(old);
+    }
+
+    IOReturn configureEvents(uint32_t selector, IOExternalMethodArguments *a) {
+        if (!peer || !eventLock) return kIOReturnUnsupported;
+        if (selector == 4) { stopEvents(false); return kIOReturnSuccess; }
+        if (selector == 2 && (!a->asyncReference || !a->asyncReferenceCount ||
+            a->asyncReferenceCount > kOSAsyncRef64Count || a->asyncWakePort == MACH_PORT_NULL))
+            return kIOReturnBadArgument;
+        OSAsyncReference64 old = {};
+        bool release = false;
+        IOReturn rc = kIOReturnSuccess;
+        IOLockLock(eventLock);
+        if (closed) rc = kIOReturnNotOpen;
+        else if (selector == 2) {
+            release = hasWake;
+            if (release) memcpy(old, wake, sizeof(old));
+            memset(wake, 0, sizeof(wake));
+            memcpy(wake, a->asyncReference, a->asyncReferenceCount * sizeof(io_user_reference_t));
+            hasWake = true;
+        } else if (!listening) {
+            memset(records->getBytesNoCopy(), 0, OPD_AWDL_IOUC_RING_BYTES);
+            memset(offsets->getBytesNoCopy(), 0, OPD_AWDL_IOUC_STATE_BYTES);
+            sequence = 0;
+            next = listeners;
+            listeners = this;
+            listening = true;
+        }
+        IOLockUnlock(eventLock);
+        if (release) releaseAsyncReference64(old);
+        return rc;
+    }
+
+    IOReturn request(IOExternalMethodArguments *a, Message &m) {
+        using namespace opd2515_a80211;
+        if (auto *in = a->structureInputDescriptor) {
+            if (in->getLength() != sizeof(m) || in->prepare() != kIOReturnSuccess)
+                return kIOReturnBadArgument;
+            const auto got = in->readBytes(0, &m, sizeof(m));
+            in->complete();
+            if (got != sizeof(m)) return kIOReturnVMError;
+        } else {
+            if (!a->structureInput || a->structureInputSize != sizeof(m)) return kIOReturnBadArgument;
+            memcpy(&m, a->structureInput, sizeof(m));
+        }
+        const bool set = m.cmd == kSiocSa80211;
+        if ((!set && m.cmd != kSiocGa80211) || m.sent > sizeof(m.payload))
+            return kIOReturnBadArgument;
+        auto *out = a->structureOutputDescriptor;
+        const uint64_t room = out ? a->structureOutputDescriptorSize : a->structureOutputSize;
+        if (!set && (!room || (out ? room > out->getLength() : !a->structureOutput)))
+            return kIOReturnBadArgument;
+        auto &r = m.request;
+        uint32_t n = r.req_len;
+        if (!n && set) n = m.sent;
+        if (!n && !set && room != 4) n = room > sizeof(m.payload) ? sizeof(m.payload) : uint32_t(room);
+        if (n > sizeof(m.payload) || (set && n > m.sent)) return kIOReturnBadArgument;
+        r.req_data = 0;
+        r.req_kernel = 1;
+        r.req_len = n;
+        memset(r.req_if_name, 0, sizeof(r.req_if_name));
+        if (peer) memcpy(r.req_if_name, "awdl0", 5);
+        else memcpy(r.req_if_name, "en0", 3);
+        const auto fn = __atomic_load_n(peer ? &gAwdl.kreq : &gWifi.kreq, __ATOMIC_ACQUIRE);
+        if (!fn) return kIOReturnNotReady;
+        memset(m.payload + m.sent, 0, sizeof(m.payload) - m.sent);
+        int rc = fn(m.cmd, &r, m.payload, n);
+        // Apple80211 callers consume BSD status codes from method 0.
+        if (rc || set) {
+            a->structureOutputDescriptorSize = 0;
+            a->structureOutputSize = 0;
+            return static_cast<IOReturn>(rc);
+        }
+        if (r.req_len > n) return kIOReturnNoSpace;
+        const void *src = r.req_len ? static_cast<const void *>(m.payload) : &r.req_val;
+        const uint32_t bytes = r.req_len ? r.req_len : sizeof(r.req_val);
+        if (bytes > room) return kIOReturnNoSpace;
+        if (out) {
+            if (out->prepare() != kIOReturnSuccess) return kIOReturnVMError;
+            const auto wrote = out->writeBytes(0, src, bytes);
+            out->complete();
+            if (wrote != bytes) return kIOReturnVMError;
+            a->structureOutputDescriptorSize = bytes;
+        } else {
+            memcpy(a->structureOutput, src, bytes);
+            a->structureOutputSize = bytes;
+        }
+        return kIOReturnSuccess;
+    }
+public:
+    bool start(IOService *provider) override {
+        peer = OSDynamicCast(IO80211P2PInterface, provider) != nullptr;
+        if (peer) {
+            if (!eventLock) return false;
+            const IOOptionBits opts = IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryKernelUserShared);
+            records = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, opts, OPD_AWDL_IOUC_RING_BYTES, page_size);
+            offsets = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, opts, OPD_AWDL_IOUC_STATE_BYTES, page_size);
+            if (!records || !offsets || !records->getBytesNoCopy() || !offsets->getBytesNoCopy()) return false;
+        }
+        return IOUserClient::start(provider);
+    }
+    static void initEvents() {
+        if (!eventLock) eventLock = IOLockAlloc();
+    }
+    static void emit(uint32_t code, const void *payload, size_t len) {
+        if (!eventLock) return;
+        clock_sec_t sec = 0;
+        clock_usec_t usec = 0;
+        clock_get_calendar_microtime(&sec, &usec);
+        IOLockLock(eventLock);
+        for (auto *c = listeners; c; c = c->next) {
+            auto *ring = static_cast<uint8_t *>(c->records->getBytesNoCopy());
+            auto *state = static_cast<opd_awdl_iouc_ring_state *>(c->offsets->getBytesNoCopy());
+            if (opd_awdl_iouc_ring_write(ring, OPD_AWDL_IOUC_RING_BYTES, state, &c->sequence,
+                                         code, "awdl0", payload, len, sec, usec) && c->hasWake)
+                c->sendAsyncResult64WithOptions(c->wake, kIOReturnSuccess, nullptr, 0, kIOUserNotifyOptionCanDrop);
+        }
+        IOLockUnlock(eventLock);
+    }
+    IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **mem) override {
+        if (!peer || !options || !mem || (type != 1 && type != 2)) return kIOReturnBadArgument;
+        IOLockLock(eventLock);
+        if (!listening || closed) { IOLockUnlock(eventLock); return kIOReturnNotReady; }
+        *mem = type == 1 ? records : offsets;
+        *options = type == 1 ? kIOMapReadOnly : 0;
+        (*mem)->retain();
+        IOLockUnlock(eventLock);
+        return kIOReturnSuccess;
+    }
+    void free() override {
+        stopEvents(true);
+        OSSafeReleaseNULL(records);
+        OSSafeReleaseNULL(offsets);
+        IOUserClient::free();
+    }
+    IOReturn clientClose() override {
+        stopEvents(true);
+        terminate();
+        return kIOReturnSuccess;
+    }
+    IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *a,
+                            IOExternalMethodDispatch *, OSObject *, void *) override {
+        if (isInactive()) return kIOReturnNotOpen;
+        if (!a || a->scalarInputCount || a->scalarOutputCount) return kIOReturnBadArgument;
+        if (selector >= 2 && selector <= 4) return configureEvents(selector, a);
+        if (selector == 1 || selector == 5 || selector == 7) {
+            if (!a->structureOutput || !a->structureOutputSize || a->structureOutputDescriptor)
+                return kIOReturnBadArgument;
+            *static_cast<uint8_t *>(a->structureOutput) = (selector == 1 || (selector == 5 && peer)) ? 1 : 0;
+            a->structureOutputSize = 1;
+            return kIOReturnSuccess;
+        }
+        if (selector) return kIOReturnUnsupported;
+        auto *m = static_cast<Message *>(IOMallocData(sizeof(Message)));
+        if (!m) return kIOReturnNoMemory;
+        IOReturn result = request(a, *m);
+        memset(m, 0, sizeof(Message));
+        IOFreeData(m, sizeof(Message));
+        return result;
+    }
+};
+IO80211APIUserClient *IO80211APIUserClient::listeners = nullptr;
+IOLock *IO80211APIUserClient::eventLock = nullptr;
+OSDefineMetaClassAndStructors(IO80211APIUserClient, IOUserClient)
+
+IOReturn IO80211Interface::newUserClient(task_t task, void *security, UInt32 type,
+                                        OSDictionary *, IOUserClient **handler) {
+    if (!handler) return kIOReturnBadArgument;
+    *handler = nullptr;
+    if (type) return kIOReturnUnsupported;
+    if (!security || IOUserClient::clientHasPrivilege(security, kIOClientPrivilegeAdministrator)
+        != kIOReturnSuccess) {
+        sm8845_usbcon_printf("[wifi-if27] api open refused (privilege)\r\n");
+        return kIOReturnNotPrivileged;
+    }
+    auto *client = OSTypeAlloc(IO80211APIUserClient);
+    if (!client) return kIOReturnNoMemory;
+    if (!client->initWithTask(task, security, type) || !client->attach(this)) {
+        client->release();
+        return kIOReturnError;
+    }
+    if (!client->start(this)) {
+        client->detach(this);
+        client->release();
+        return kIOReturnNotReady;
+    }
+    const bool peer = OSDynamicCast(IO80211P2PInterface, this) != nullptr;
+    if (!peer) opd2515_wifi_net_on_client_opened();
+    *handler = client;
+    sm8845_usbcon_printf("[wifi-if27] api open peer=%u\r\n", unsigned(peer));
+    return kIOReturnSuccess;
+}
+
 extern "C" {
 
 void opd2515_wifi_ifnet27_static_init(void) {
@@ -388,6 +627,7 @@ void opd2515_wifi_ifnet27_static_init(void) {
         return;
     }
     opd2515_wifi_ifnet27_ctors();
+    IO80211APIUserClient::initEvents();
     (void)OSMetaClass::postModLoad(handle);
 }
 
@@ -567,20 +807,8 @@ void opd2515_ethernet_awdl_set_mac(const uint8_t mac[6]) {
 }
 
 void opd2515_ethernet_awdl_post_event(uint32_t code, const void *payload, size_t len) {
-    char ifName[16] = "awdl0";
-    struct kev_msg msg;
-    memset(&msg, 0, sizeof(msg));
-    msg.vendor_code = KEV_VENDOR_APPLE;
-    msg.kev_class = 6u;    // KEV_IEEE80211_CLASS
-    msg.kev_subclass = 1u; // KEV_APPLE80211_SUBCLASS
-    msg.event_code = code;
-    msg.dv[0].data_length = sizeof(ifName);
-    msg.dv[0].data_ptr = ifName;
-    if (payload && len > 0u) {
-        msg.dv[1].data_length = static_cast<uint32_t>(len);
-        msg.dv[1].data_ptr = const_cast<void *>(payload);
-    }
-    (void)opd2515_wifi_kev_post(&msg);
+    IO80211APIUserClient::emit(code, payload, len);
+    // postAwdlEvent already handles BSD notifications. AF_RX stays on the private ring.
 }
 
 } // extern "C"

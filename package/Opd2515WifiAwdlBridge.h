@@ -83,6 +83,7 @@ void opd2515_wifi_awdl_start(const uint8_t primary_mac[6]);
 void opd2515_wifi_awdl_sleep_quiesce(void);
 void opd2515_wifi_awdl_radio_power(int on);
 void opd2515_wifi_awdl_dump_stats(void);
+void opd2515_wifi_awdl_options(uint64_t flags);
 void opd2515_wifi_awdl_on_mac_changed(const uint8_t mac[6]);
 
 /* Opd2515Ethernet.cpp awdl0 virtual NIC hooks. */

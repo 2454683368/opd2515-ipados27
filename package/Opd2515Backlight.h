@@ -19,6 +19,10 @@ constexpr uint32_t pctFromFixedNits(int32_t fixed) {
 constexpr uint32_t pctFromSlider(uint32_t value) {
     return value >= kSliderMax ? 100u : clampPct((value * 100u + kSliderMax / 2) / kSliderMax);
 }
+constexpr uint32_t pctFromMilliNits(uint32_t value) {
+    return value >= kMaxNits * 1000u ? 100u :
+        clampPct(static_cast<int>((value + kMaxNits * 5u) / (kMaxNits * 10u)));
+}
 constexpr uint32_t dbv(int pct) { return clampPct(pct) * kMaxDbv / 100u; }
 constexpr uint32_t slider(int pct) { return (clampPct(pct) * kSliderMax + 50u) / 100u; }
 constexpr uint32_t milliNits(int pct) { return clampPct(pct) * kMaxNits * 10u; }

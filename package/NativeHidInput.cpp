@@ -161,7 +161,7 @@ static void dispatch(IOService *self,OSObject *event,IOOptionBits options) {
                 const uint32_t mask=(uint32_t)call<int32_t,uint32_t,IOOptionBits>(event,kGetInteger,kDivGetInteger,kMask,0);
                 call<void,uint32_t,int32_t,IOOptionBits>(event,kSetInteger,kDivSetInteger,kMask,(int32_t)(mask|kFromEdgeTip),0);
             }
-        } else if(!children) mark(event);   // one transducer dispatched on its own
+        } else if(!children || (OSDynamicCast(OSArray,children) && !children->getCount())) mark(event);   // one transducer dispatched on its own
     }
 #if __has_feature(ptrauth_calls)
     originalDispatch(self,event,options);
@@ -274,7 +274,8 @@ class NativeHidInput : public IOHIDDevice {
         return handleReport(report,0,0);
 #endif
     }
-    uint32_t lastSeq=0;
+    uint32_t lastSeq=0, retrySeq=0;
+    unsigned retryCount=0;
     // Fingers sent as down in the previous report; a vanished identifier gets one explicit tip-up report.
     int prevIds[TOUCH_FINGERS]={-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
     int prevX[TOUCH_FINGERS]={},prevY[TOUCH_FINGERS]={};
@@ -333,16 +334,31 @@ class NativeHidInput : public IOHIDDevice {
             f[4]=(unsigned char)self->prevY[j];f[5]=(unsigned char)(self->prevY[j]>>8);
             ++slot;edge::native_touch_hid_multi[2]=edge::native_touch_hid_multi[2]+1;
         }
-        for(unsigned j=0;j<TOUCH_FINGERS;++j) {
-            self->prevIds[j]=j<downCount?nextIds[j]:-1;
-            if(j<downCount){self->prevX[j]=nextX[j];self->prevY[j]=nextY[j];}
-        }
-        if(!slot)return;
+        if(!slot){self->retryCount=0;return;}
         report[1+TOUCH_FINGERS*6]=(unsigned char)slot;
         IOBufferMemoryDescriptor *buffer=IOBufferMemoryDescriptor::withBytes(report,sizeof(report),kIODirectionNone);
         IOReturn result=buffer?self->submitReport(buffer):kIOReturnNoMemory;
         OSSafeReleaseNULL(buffer);
         native_hid_input_observed(6,result);
+        // Only advance the previous-contact set on successful delivery.
+        if(result!=kIOReturnSuccess){
+            if(self->retrySeq!=before){ self->retrySeq=before; self->retryCount=0; }
+            if(self->timer && self->touchOnly && self->retryCount<3){
+                ++self->retryCount;
+                self->lastSeq=before-2u;
+                self->timer->setTimeoutMS(8);
+            }else if(self->timer && self->touchOnly && slot>downCount){
+                // A lift may be the last frame even if other contacts remain stationary.
+                self->lastSeq=before-2u;
+                self->timer->setTimeoutMS(1000);
+            }else self->retryCount=0;
+            return;
+        }
+        self->retryCount=0;
+        for(unsigned j=0;j<TOUCH_FINGERS;++j) {
+            self->prevIds[j]=j<downCount?nextIds[j]:-1;
+            if(j<downCount){self->prevX[j]=nextX[j];self->prevY[j]=nextY[j];}
+        }
         native_touch_hid_reports=native_touch_hid_reports+1;
     }
     // The button driver's thread calls buttonsNotify on every change of the pressed set.
@@ -433,7 +449,11 @@ class NativeHidInput : public IOHIDDevice {
     static void tick(OSObject *owner,IOTimerEventSource *source) {
         NativeHidInput *self=OSDynamicCast(NativeHidInput,owner);if(!self)return;
         native_hid_live_checkpoint(self);
-        if(self->touchOnly){source->setTimeoutMS(1000);return;}
+        if(self->touchOnly){
+            source->setTimeoutMS(1000);
+            if(self->retryCount)self->touchSend();
+            return;
+        }
         if(!self->down && !hasEventDriver(self,4)) {
             native_hid_input_observed(3,0);
             source->setTimeoutMS(1000);

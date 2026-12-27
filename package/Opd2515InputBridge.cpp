@@ -632,7 +632,13 @@ void opd2515_touch_hid_tick(void) {}
 void opd2515_touch_hid_print_status(void) {
     sm8845_usbcon_printf("[hid-bridge] iPadOS 27 native touch active, reports=%u\r\n", native_touch_hid_reports);
 }
-void opd2515_touch_hid_print_gesture_status(void) {}
+extern volatile uint32_t native_touch_edge_stats[4], native_touch_hid_multi[3];
+void opd2515_touch_hid_print_gesture_status(void) {
+    sm8845_usbcon_printf("[touch edge] installed=%u contacts=%u from_edge=%u skipped=%u multi=%u max=%u lifts=%u reports=%u\r\n",
+        native_touch_edge_stats[0], native_touch_edge_stats[1], native_touch_edge_stats[2],
+        native_touch_edge_stats[3], native_touch_hid_multi[0], native_touch_hid_multi[1],
+        native_touch_hid_multi[2], native_touch_hid_reports);
+}
 void opd2515_touch_hid_get_kbd_perf(uint32_t *p50Us, uint32_t *p95Us, uint32_t *cnt) {
     if (p50Us) *p50Us = 0u;
     if (p95Us) *p95Us = 0u;

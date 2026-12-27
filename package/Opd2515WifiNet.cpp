@@ -46,6 +46,8 @@ struct WifiNetState {
     ifnet_t ifp = nullptr;
     bool attached = false;
     bool power = true;
+    uint32_t batteryPresent = 1;
+    uint64_t p2pFlags = 0;
     OpdWifiRecovery recovery;
     bool linkSuppressed = false;
     bool sleeping = false;   // platform sleep: link closed, joins refused until the wake
@@ -639,6 +641,21 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
 
     if (isSet) {
         switch (type) {
+        case 389: { // USERSPACE_P2P_OPTIONS, version/reserved followed by flags
+            if (inLen != 16u) { rc = EINVAL; break; }
+            rc = copyInReq(rq, w, 16u);
+            if (!rc) {
+                memcpy(&gNet.p2pFlags, w + 2, sizeof(gNet.p2pFlags));
+                opd2515_wifi_awdl_options(gNet.p2pFlags);
+            }
+            break;
+        }
+        case 566: { // HAS_BATTERY
+            if (inLen != 8u) { rc = EINVAL; break; }
+            rc = copyInReq(rq, w, 8u);
+            if (!rc) gNet.batteryPresent = w[1] != 0u;
+            break;
+        }
         case kPower: {
             uint32_t in[6] = {};
             if (copyInReq(rq, in, sizeof(in))) {
@@ -945,6 +962,20 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
         }
     } else {
         switch (type) {
+        case 97: { // VIRTUAL_IF_PARENT: infrastructure has no parent.
+            const char parent[16] = {};
+            rc = inLen == sizeof(parent) ? copyOutReq(rq, parent, sizeof(parent)) : EINVAL;
+            break;
+        }
+        case 389:
+            w[0] = 1u;
+            w[1] = 0u;
+            memcpy(w + 2, &gNet.p2pFlags, sizeof(gNet.p2pFlags));
+            rc = inLen == 16u ? copyOutReq(rq, w, 16u) : EINVAL;
+            break;
+        case 566:
+            rc = answerValue(rq, gNet.batteryPresent);
+            break;
         case kPower:
             w[0] = 1u; w[1] = 1u; w[2] = gNet.recovery.powerOn(gNet.power, rawState != OPD_STA_OFF);
             rc = copyOutReq(rq, w, 24u);
@@ -1145,7 +1176,7 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
     const bool alwaysLogSet = isSet && (type == kPower || type == kScanReq || type == kScanReqMultiple ||
                                         type == kAssociate || type == kDisassociate || type == kDeauth);
     const bool expectedUnsupported = (!isSet && rc == EOPNOTSUPP &&
-        (type == 96 || type == 97 || type == 115 || type == 387 || type == 423 || type == 574));
+        (type == 96 || type == 115 || type == 387 || type == 423 || type == 574));
     if (firstSeen || alwaysLogSet || (!expectedUnsupported && (rc == EOPNOTSUPP || rc == EINVAL) && gNet.ioctlErrLogCnt < 48u)) {
         if (!firstSeen && !alwaysLogSet) gNet.ioctlErrLogCnt++;
         sm8845_usbcon_printf("[wifi-net] a80211 %s %c type=%d len=%u->%u val=%d rc=%d\r\n",

@@ -1,0 +1,22 @@
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -2353,2 +2353,19 @@
+ 	exitval = p->p_xstat;
++	/* Only fixed UI service labels and wait status. No user paths or payloads. */
++	if (exitval != 0) {
++		extern void sm8845_usbcon_printf(const char *, ...) __printflike(1, 2);
++		const char *label = NULL;
++		if (strcmp(p->p_comm, "DocumentsApp") == 0 || strcmp(p->p_comm, "Files") == 0) {
++			label = "Files";
++		} else if (strcmp(p->p_comm, "fileproviderd") == 0) {
++			label = "fileproviderd";
++		} else if (strcmp(p->p_comm, "iconservicesagen") == 0 || strcmp(p->p_comm, "iconservicesagent") == 0) {
++			label = "iconservicesagent";
++		} else if (strcmp(p->p_comm, "iconservicesd") == 0) {
++			label = "iconservicesd";
++		}
++		if (label) {
++			sm8845_usbcon_printf("[ui-exit] %s status=0x%x\r\n", label, (unsigned)exitval);
++		}
++	}
+ 	KERNEL_DEBUG_CONSTANT_IST(KDEBUG_COMMON,

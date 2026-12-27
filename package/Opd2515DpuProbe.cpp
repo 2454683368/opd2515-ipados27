@@ -52,6 +52,9 @@ void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
 void sm8845_usbcon_register_reset_hook(void (*fn)(void));
 void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 
+unsigned native_legacy_prepare_report(char *, unsigned);
+int opd2515_backlight27_is_active(void);
+uint32_t opd2515_backlight27_requests(void);
 volatile uint32_t native_ufs_dpu_state = 0;
 bool     opd2515_dpu_direct_start(void);
 uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count);
@@ -1312,6 +1315,7 @@ int opd2515DpuUsbconCmd(const char *line) {
             "  dpu hbm <3516..4094> - set BOE XN254 HBM brightness (0xdbe..0xffe)\r\n"
             "  dpu fps [60|90|120|144] - query or switch BOE XN254 hardware refresh rate\r\n"
             "  dpu ulps [on|off|test|status] - DSI0 sleep ULPS hot-switch & self-test\r\n"
+            "  dpu timing - swap, prepare and vsync statistics\r\n"
             "  dpu vblank [on|off|status] - DPU 13.0 INTF_1 hardware VBlank IRQ status & hot-toggle\r\n");
         sm8845_usbcon_printf(
             "  dpu idle [off|rate <0|60|90>|refresh <0..60>] - slow down while the picture is still\r\n");
@@ -1331,6 +1335,20 @@ int opd2515DpuUsbconCmd(const char *line) {
             "\r\n[dpu] direct: live=%u state=0x%08x bank=CB%u flips=%u faults=%u lastIova=0x%08x stride=%u CTL_FLUSH=0x%08x CB_FSR=0x%08x\r\n",
             gDir.live ? 1u : 0u, native_ufs_dpu_state, gDir.bank,
             gDir.flipCount, gDir.faultCount, gDir.lastIova, gDir.lastStride, fl, fsr);
+        return 1;
+    }
+    if (strcmp(arg, "timing") == 0) {
+        sm8845_usbcon_printf("[dpu] backlight active=%d requests=%u pct=%d target=%u\r\n",
+            opd2515_backlight27_is_active(), opd2515_backlight27_requests(),
+            (int)__atomic_load_n(&gBlCurPct, __ATOMIC_ACQUIRE),
+            (unsigned)__atomic_load_n(&gBlTarget, __ATOMIC_ACQUIRE));
+        char *report = static_cast<char *>(IOMallocData(512));
+        if (!report) return 1;
+        report[0] = 0;
+        native_legacy_prepare_report(report, 512);
+        report[511] = 0;
+        sm8845_usbcon_printf("[dpu] %s\r\n", report);
+        IOFreeData(report, 512);
         return 1;
     }
     if (strcmp(arg, "idle") == 0 || strncmp(arg, "idle ", 5) == 0) {

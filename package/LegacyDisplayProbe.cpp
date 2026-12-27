@@ -71,7 +71,7 @@ uint32_t opd2515_dpu_get_fps(void);
 void opd2515_dpu_idle_tick(uint32_t, uint32_t, int);
 extern volatile uint64_t opd2515_ui_touch_abs, opd2515_ui_hid_abs;
 volatile uint64_t opd2515_ui_swap_abs, opd2515_ui_fast_swap_abs;
-volatile uint32_t opd2515_ui_swap_boost;
+volatile uint32_t opd2515_ui_swap_boost = 1u;
 
 static bool directRequested() {
     unsigned mode = 0;
@@ -90,11 +90,13 @@ static void panelIdle(void *, wait_result_t) {
     for (;;) {
         const uint64_t touch = __atomic_load_n(&opd2515_ui_touch_abs, __ATOMIC_ACQUIRE);
         const uint64_t hid = __atomic_load_n(&opd2515_ui_hid_abs, __ATOMIC_ACQUIRE);
-        const uint64_t last = touch > hid ? touch : hid;
+        const uint64_t swap = __atomic_load_n(&opd2515_ui_swap_abs, __ATOMIC_ACQUIRE);
+        const uint64_t input = touch > hid ? touch : hid;
+        const uint64_t last = swap > input ? swap : input;
         const uint64_t now = mach_absolute_time();
         uint64_t ns = 0, idle = 0;
         absolutetime_to_nanoseconds(now, &ns);
-        absolutetime_to_nanoseconds(now - last, &idle);
+        absolutetime_to_nanoseconds(now > last ? now - last : 0, &idle);
         opd2515_dpu_idle_tick(ns / 1000000, idle / 1000000, opd2515_buttons_is_screen_off());
         IOSleep(100);
     }
@@ -359,6 +361,9 @@ extern "C" unsigned native_legacy_prepare_report(char *out,unsigned cap) {
         native_legacy_prepare_calls,native_legacy_prepare_failures,native_legacy_prepare_retried,native_legacy_prepare_max_attempts,
         (unsigned long long)(native_legacy_prepare_wait_us/1000),vsyncHz,(unsigned long long)vsyncEvents[1],(unsigned long long)vsyncEvents[0],
         (unsigned long long)vsyncEvents[2],(unsigned long long)vsyncEvents[3],(unsigned long long)vsyncEvents[4],(unsigned long long)vsyncEvents[5]);
+    if(at<cap) at+=(unsigned)snprintf(out+at,cap-at," accepted=%u rejected=%u reason=%u",
+        (unsigned)native_legacy_swap_accepted_count,(unsigned)native_legacy_swap_rejected_count,
+        (unsigned)native_legacy_swap_validation_reason);
     if(&native_legacy_formats && at<cap) {
         const volatile uint32_t *f=native_legacy_formats;
         at+=(unsigned)snprintf(out+at,cap-at," fmt %u/%u/%u no %u:%08x direct %u gpu %u/%u cpu %u/%u",f[0],f[1],f[2],f[3],f[4],f[5],f[6],f[7],f[8],f[9]);
