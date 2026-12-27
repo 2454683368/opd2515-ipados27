@@ -16,6 +16,7 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include <kern/thread.h>
+#include <kern/clock.h>
 #include <pexpert/pexpert.h>
 #include <stdint.h>
 #include <string.h>
@@ -41,6 +42,12 @@ extern volatile uint32_t opd2515_touch_max_y;
 void opd2515_touch_set_sink(void (*sink)(void *), void *ctx);
 void opd2515_touch_probe(void);
 void native_hid_input_probe(void);
+void opd2515_backlight_set_screen_off(int off);
+volatile uint32_t native_legacy_panel_off = 0;
+int opd2515_buttons_is_screen_off(void) {
+    return __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE);
+}
+volatile uint64_t opd2515_ui_touch_abs, opd2515_ui_hid_abs;
 void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 }
 
@@ -70,6 +77,7 @@ void publishTouchFrame(uint32_t n, const int *xs, const int *ys, const int *ids)
     const uint32_t seq = native_touch_seq;
     native_touch_seq = seq + 1u;
     __asm__ volatile("dmb ish" ::: "memory");
+    __atomic_store_n(&opd2515_ui_touch_abs, mach_absolute_time(), __ATOMIC_RELEASE);
     native_touch_count = n;
     for (uint32_t i = 0; i < n; ++i) {
         native_touch_xs[i] = xs[i];
@@ -121,6 +129,7 @@ void onGoodixTouchFrame(void *) {
 // ---- Read-only SPMI PMIC Arbiter v8.0 hardware button poller ----
 constexpr uint64_t kSpmiCorePhys   = 0x0c400000ULL;
 constexpr uint64_t kSpmiMapPhys    = 0x0c403000ULL;
+constexpr uint64_t kSpmiOwnerPhys  = 0x0c42a000ULL;
 constexpr uint64_t kSpmiObsPhys    = 0x0c4c0000ULL;
 constexpr uint32_t kPonPpid        = 0x013u; // SID 0 PMK8550 pon_hlos@1300
 constexpr uint32_t kVolDownPpid    = 0x18du; // SID 1 PM8550 pinctrl@8800 gpio6
@@ -163,6 +172,9 @@ bool spmiObsRead8(volatile uint8_t *obs, uint32_t apid, uint8_t reg, uint8_t &ou
 void spmiButtonPollThread(void *, wait_result_t) {
     IODeviceMemory *mCore = IODeviceMemory::withRange(kSpmiCorePhys, 0x3000ULL);
     IODeviceMemory *mMap  = IODeviceMemory::withRange(kSpmiMapPhys,  0x8000ULL);
+    IODeviceMemory *mOwner = IODeviceMemory::withRange(kSpmiOwnerPhys, 0x8000ULL);
+    IOMemoryMap *ownerMap = mOwner ? mOwner->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    OSSafeReleaseNULL(mOwner);
     IODeviceMemory *mObs  = IODeviceMemory::withRange(kSpmiObsPhys,  0x40000ULL);
     IOMemoryMap *coreMap = mCore ? mCore->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
     IOMemoryMap *mapMap  = mMap  ? mMap->map(kIOMapAnywhere | kIOMapInhibitCache)  : nullptr;
@@ -170,11 +182,13 @@ void spmiButtonPollThread(void *, wait_result_t) {
     OSSafeReleaseNULL(mCore);
     OSSafeReleaseNULL(mMap);
     OSSafeReleaseNULL(mObs);
-    if (!coreMap || !mapMap || !obsMap) {
+    if (!coreMap || !mapMap || !obsMap || !ownerMap) {
+        OSSafeReleaseNULL(ownerMap);
         OSSafeReleaseNULL(coreMap); OSSafeReleaseNULL(mapMap); OSSafeReleaseNULL(obsMap);
         return;
     }
 
+    auto *owner = reinterpret_cast<volatile uint8_t *>(ownerMap->getVirtualAddress());
     auto *core = reinterpret_cast<volatile uint8_t *>(coreMap->getVirtualAddress());
     auto *cmap = reinterpret_cast<volatile uint8_t *>(mapMap->getVirtualAddress());
     auto *obs  = reinterpret_cast<volatile uint8_t *>(obsMap->getVirtualAddress());
@@ -188,29 +202,53 @@ void spmiButtonPollThread(void *, wait_result_t) {
         const uint32_t entry = mmioRd32(cmap, static_cast<uint64_t>(apid) * 4u);
         if (entry == 0u || entry == 0xffffffffu) continue;
         const uint32_t ppid = v8 ? (entry & 0xfffu) : ((entry >> 8) & 0xfffu);
-        if (ppid == kPonPpid && ponApid < 0) ponApid = static_cast<int>(apid);
-        if (ppid == kVolDownPpid && volDnApid < 0) volDnApid = static_cast<int>(apid);
-        if (ponApid >= 0 && volDnApid >= 0) break;
+        if (ppid != kPonPpid && ppid != kVolDownPpid) continue;
+        const uint32_t ee = mmioRd32(owner, apid * 4u) & 7u;
+        const bool irqOwn = v8 ? (entry >> 31) != 0 : (entry & (1u << 24)) != 0;
+        int &selected = ppid == kPonPpid ? ponApid : volDnApid;
+        if (selected < 0 || ee == 0u || irqOwn) selected = static_cast<int>(apid);
     }
+    ownerMap->release();
+    coreMap->release();
+    mapMap->release();
     IOLog("OPD2515-BTN: SPMI ver=0x%08x v8=%u maxApids=%u ponApid=%d volDnApid=%d\n",
           ver, v8 ? 1u : 0u, maxApids, ponApid, volDnApid);
     if (ponApid < 0 && volDnApid < 0) {
-        coreMap->release(); mapMap->release(); obsMap->release();
+        obsMap->release();
         return;
     }
 
     uint32_t prevMask = 0;
+    uint64_t pressedAt = 0;
+    bool longPress = false;
     for (;;) {
-        uint32_t mask = 0;
+        // Failed observer reads are not button releases.
+        uint32_t mask = prevMask;
         uint8_t sts = 0;
         if (ponApid >= 0 && spmiObsRead8(obs, static_cast<uint32_t>(ponApid), kRegIntRtSts, sts)) {
+            mask &= ~6u;
             if (sts & kBitPower) mask |= (1u << 1); // Consumer Power
             if (sts & kBitResin) mask |= (1u << 2); // Consumer Volume Increment
         }
         if (volDnApid >= 0 && spmiObsRead8(obs, static_cast<uint32_t>(volDnApid), kRegIntRtSts, sts)) {
+            mask &= ~8u;
             if ((sts & kBitGpio) == 0u) mask |= (1u << 3); // Active LOW -> Consumer Volume Decrement
         }
+        const uint64_t now = mach_absolute_time();
+        if ((mask & 2u) && !(prevMask & 2u)) {
+            pressedAt = now;
+            longPress = false;
+        }
+        if (prevMask & 2u) {
+            uint64_t ns = 0;
+            absolutetime_to_nanoseconds(now - pressedAt, &ns);
+            if (ns >= 600000000ULL) longPress = true;
+            if (!(mask & 2u) && !longPress)
+                opd2515_backlight_set_screen_off(!opd2515_buttons_is_screen_off());
+        }
+        // Forward both edges unchanged, including a shutdown hold and volume chords.
         if (mask != prevMask) {
+            __atomic_store_n(&opd2515_ui_hid_abs, now, __ATOMIC_RELEASE);
             prevMask = mask;
             if (void (*sink)(void *, uint32_t) = __atomic_load_n(&gNativeButtonsSink, __ATOMIC_ACQUIRE)) {
                 sink(gNativeButtonsCtx, mask);

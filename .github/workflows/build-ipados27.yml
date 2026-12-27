@@ -19,9 +19,9 @@ on:
         options: ["64", "96", "128", "22"]
         default: "96"
       core_ref:
-        description: "UniXNU/UniXNU commit SHA"
+        description: "GuangYiDing/UniXNU commit SHA (opd2515 branch)"
         type: string
-        default: "46e733132a52b16fb92f12802cfbe244814e6f2b"
+        default: "29bda127675797754559704bbfac1e1219ca5abe"
       runner:
         description: "GitHub Actions macOS runner image (macos-26 / Xcode 26.6 required for 24A446 XnuPrelink)"
         type: choice
@@ -74,10 +74,10 @@ jobs:
           path: device
           persist-credentials: false
 
-      - name: Check out UniXNU core
+      - name: Check out UniXNU core (GuangYiDing/UniXNU opd2515 fork)
         uses: actions/checkout@v4
         with:
-          repository: UniXNU/UniXNU
+          repository: GuangYiDing/UniXNU
           ref: ${{ inputs.core_ref }}
           path: UniXNU
           submodules: recursive
@@ -104,13 +104,35 @@ jobs:
 
       - name: Install host build tools
         run: |
-          brew install dtc llvm lld cmake ninja nasm unifdef mtools blacktop/tap/ipsw
+          brew install dtc llvm lld cmake ninja nasm unifdef mtools glslang bison shaderc spirv-tools blacktop/tap/ipsw
           echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
           echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
           python3 --version
           df -h "$GITHUB_WORKSPACE"
+
+      - name: Restore cached Turnip/Metal/AppSync iOS 27 runtime
+        id: runtime-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            UniXNU/build/opd2515-runtime-cache/gpuaddon.bin
+            UniXNU/build/opd2515-runtime-cache/owner-trust.bundle
+            UniXNU/build/opd2515-runtime-cache/appsync-signer
+          key: opd2515-ios27-runtime-v1-24A446-${{ inputs.core_ref }}
+
+      - name: Install Rust 1.98.0 + rust-src (for AdrenoMetal bridge, on cache miss)
+        if: steps.runtime-cache.outputs.cache-hit != 'true'
+        run: |
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src
+          rustup run 1.98.0 rustc --version
 
       - name: Restore cached UniXNU feeds and IPSW inputs (runner-agnostic)
         uses: actions/cache@v4
@@ -126,9 +148,9 @@ jobs:
       - name: Restore cached XNU build outputs (per-runner Xcode version)
         uses: actions/cache@v4
         with:
-          key: opd2515-xnu-v3-${{ inputs.runner || 'macos-26' }}-${{ hashFiles('device/board.toml', 'device/configs/*', 'device/feeds.toml', 'device/patches/**', 'device/soc/**') }}-${{ github.run_id }}
+          key: opd2515-xnu-v4-${{ inputs.runner || 'macos-26' }}-${{ inputs.core_ref }}-${{ hashFiles('device/board.toml', 'device/configs/*', 'device/feeds.toml', 'device/patches/**', 'device/soc/**') }}-${{ github.run_id }}
           restore-keys: |
-            opd2515-xnu-v3-${{ inputs.runner || 'macos-26' }}-
+            opd2515-xnu-v4-${{ inputs.runner || 'macos-26' }}-${{ inputs.core_ref }}-
           path: |
             UniXNU/out/opd2515/ipados-27.0.1-24A446/opd2515_ipados27/tree/.cache/xnu-work
             UniXNU/out/opd2515/ipados-27.0.1-24A446/opd2515_ipados27/tree/.cache/fakeroot
@@ -261,6 +283,75 @@ jobs:
           ls -lh "$WORK_DIR/package/Build/Out/AARCH64-DEBUG/UniXNU.efi" \
                  "$WORK_DIR/tree/build/DarwinBoot/DEBUG_CLANGPDB/AARCH64/DarwinBoot.efi"
 
+      - name: Build Turnip/AdrenoMetal/AppSync iOS 27 runtime (gpuaddon + owner trust)
+        id: runtime
+        if: inputs.build_bootimg
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          CACHE_DIR="build/opd2515-runtime-cache"
+          RT_DIR="out/opd2515/ipados-27.0.1-24A446/opd2515_ipados27/runtime"
+          TREE_DIR="out/opd2515/ipados-27.0.1-24A446/opd2515_ipados27/tree"
+          DATA_SEED="build/opd2515-data-${{ inputs.data_gib }}g.dbr"
+          if [ -f "$CACHE_DIR/gpuaddon.bin" ] && [ -f "$CACHE_DIR/owner-trust.bundle" ]; then
+            echo "CACHE HIT: reusing prebuilt iOS 27 Turnip/AdrenoMetal/AppSync runtime"
+            mkdir -p "$RT_DIR"
+            cp -f "$CACHE_DIR/gpuaddon.bin" "$RT_DIR/gpuaddon.bin"
+            cp -f "$CACHE_DIR/owner-trust.bundle" "$RT_DIR/owner-trust.bundle"
+            if [ -d "$CACHE_DIR/appsync-signer" ]; then
+              mkdir -p "$TREE_DIR/.cache"
+              rm -rf "$TREE_DIR/.cache/appsync-signer"
+              cp -R "$CACHE_DIR/appsync-signer" "$TREE_DIR/.cache/appsync-signer"
+            fi
+          else
+            if ! ./unixnu build runtime -D ../device --os 27 \
+              --local-module soc:sm8845=../device/soc/sm8845 \
+              --data-ramdisk "$DATA_SEED"; then
+              echo "=== RUNTIME BUILD FAILURE LOGS ==="
+              for f in out/opd2515/*/*/logs/runtime.log out/opd2515/*/*/runtime/*.log out/opd2515/*/*/tree/build/*/*.log out/opd2515/*/*/tree/build/*/*/*.log; do
+                [ -f "$f" ] || continue
+                echo "--- $f (tail 80) ---"
+                tail -n 80 "$f"
+              done
+              exit 1
+            fi
+            mkdir -p "$CACHE_DIR"
+            python3 - "$RT_DIR/generated.json" "$RT_DIR" "$CACHE_DIR" <<'PY'
+            import json, shutil, sys
+            from pathlib import Path
+            gen = json.loads(Path(sys.argv[1]).read_text())
+            rt_dir, cache_dir = Path(sys.argv[2]), Path(sys.argv[3])
+            addon = Path(gen['gpu_addon'])
+            trust = Path(gen['trust_cache'])
+            assert addon.is_file(), f'Missing generated gpu_addon: {addon}'
+            assert trust.is_file(), f'Missing generated trust_cache: {trust}'
+            print(f'Resolved runtime outputs: gpu_addon={addon.name} ({addon.stat().st_size} B), trust_cache={trust.name} ({trust.stat().st_size} B)')
+            shutil.copyfile(addon, cache_dir / 'gpuaddon.bin')
+            shutil.copyfile(trust, cache_dir / 'owner-trust.bundle')
+            if addon.resolve() != (rt_dir / 'gpuaddon.bin').resolve():
+                shutil.copyfile(addon, rt_dir / 'gpuaddon.bin')
+            if trust.resolve() != (rt_dir / 'owner-trust.bundle').resolve():
+                shutil.copyfile(trust, rt_dir / 'owner-trust.bundle')
+            PY
+            if [ -d "$TREE_DIR/.cache/appsync-signer" ]; then
+              rm -rf "$CACHE_DIR/appsync-signer"
+              cp -R "$TREE_DIR/.cache/appsync-signer" "$CACHE_DIR/appsync-signer"
+            fi
+          fi
+          rm -f out/ipsw/24A446/*.dmg out/ipsw/24A446/*.dmg.aea
+          df -h "$GITHUB_WORKSPACE"
+          ls -lh "$RT_DIR/gpuaddon.bin" "$RT_DIR/owner-trust.bundle"
+
+      - name: Save Turnip/Metal/AppSync iOS 27 runtime cache
+        if: inputs.build_bootimg && steps.runtime-cache.outputs.cache-hit != 'true' && steps.runtime.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            UniXNU/build/opd2515-runtime-cache/gpuaddon.bin
+            UniXNU/build/opd2515-runtime-cache/owner-trust.bundle
+            UniXNU/build/opd2515-runtime-cache/appsync-signer
+          key: opd2515-ios27-runtime-v1-24A446-${{ inputs.core_ref }}
+
       - name: Pack zero-write fastboot boot-ipados27.img and release kit
         id: bootimg
         if: inputs.build_bootimg
@@ -282,6 +373,8 @@ jobs:
           UNIXNU_EFI="$WORK_DIR/package/Build/Out/AARCH64-DEBUG/UniXNU.efi"
           DARWINBOOT_EFI="$WORK_DIR/tree/build/DarwinBoot/DEBUG_CLANGPDB/AARCH64/DarwinBoot.efi"
           DATA_SEED="$GITHUB_WORKSPACE/UniXNU/build/opd2515-data-${{ inputs.data_gib }}g.dbr"
+          GPU_ADDON="$WORK_DIR/runtime/gpuaddon.bin"
+          OWNER_TRUST="$WORK_DIR/runtime/owner-trust.bundle"
 
           OUT_DIR="$STAGE" \
           UNIXNU="$GITHUB_WORKSPACE/UniXNU" \
@@ -290,6 +383,8 @@ jobs:
           DARWINBOOT_EFI="$DARWINBOOT_EFI" \
           UNIXNU_VROOT="$VROOT_PATH" \
           UNIXNU_DATA_SEED="$DATA_SEED" \
+          UNIXNU_GPU_ADDON="$GPU_ADDON" \
+          UNIXNU_TRUSTCACHE="$OWNER_TRUST" \
           UNIXNU_IPSW_DIR="$GITHUB_WORKSPACE/UniXNU/out/ipsw/24A446" \
           UNIXNU_UNIQUE_CHIP_ID="$CHIP_ID" \
             bash "$GITHUB_WORKSPACE/device/tools/pack-ipados27-bootimg.sh" "$KERNEL_PATH"
@@ -299,7 +394,7 @@ jobs:
           cp "$UNIXNU_EFI" "$STAGE/UniXNU-bds.efi"
           cp "$DARWINBOOT_EFI" "$STAGE/DarwinBoot.efi"
           cp "$VROOT_PATH" "$STAGE/root-policies.bin"
-          (cd "$STAGE" && shasum -a 256 boot-ipados27.img kernel-staged.macho kernel.macho.adt kernel.macho.trustcache root-policies.bin UniXNU-bds.efi DarwinBoot.efi scratch-data-${{ inputs.data_gib }}g.img > SHA256SUMS.txt)
+          (cd "$STAGE" && shasum -a 256 boot-ipados27.img kernel-staged.macho kernel.macho.adt kernel.macho.trustcache kernel.macho.gpuaddon root-policies.bin UniXNU-bds.efi DarwinBoot.efi scratch-data-${{ inputs.data_gib }}g.img > SHA256SUMS.txt)
           cat "$STAGE/SHA256SUMS.txt"
 
       - name: Upload OPD2515 iPadOS 27 bootable artifacts
@@ -312,6 +407,7 @@ jobs:
             stage-out/kernel-staged.macho
             stage-out/kernel.macho.adt
             stage-out/kernel.macho.trustcache
+            stage-out/kernel.macho.gpuaddon
             stage-out/root-policies.bin
             stage-out/UniXNU-bds.efi
             stage-out/DarwinBoot.efi
@@ -349,5 +445,6 @@ jobs:
             echo "| APFS Data seed (${{ inputs.data_gib }} GiB) | ${{ steps.dataseed.outcome }} |"
             echo "| XNU kernel + prelink | ${{ steps.kernel.outcome }} |"
             echo "| BDS UniXNU.efi + DarwinBoot.efi | ${{ steps.efi.outcome }} |"
+            echo "| Turnip/AdrenoMetal/AppSync runtime | ${{ steps.runtime.outcome }} |"
             echo "| boot-ipados27.img pack | ${{ steps.bootimg.outcome }} |"
           } >> "$GITHUB_STEP_SUMMARY"

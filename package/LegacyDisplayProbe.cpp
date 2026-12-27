@@ -14,8 +14,9 @@
 #include <pexpert/pexpert.h>
 #include <mach/kmod.h>
 #include <machine/machine_routines.h>
-#include "LidClamshell.h"
+#include <kern/clock.h>
 extern "C" kmod_info_t g_kernel_kmod_info;
+extern "C" void opd2515_backlight_static_init(void) __asm__("__GLOBAL__sub_I_Opd2515Backlight27.cpp");
 extern "C" void native_legacy_display_static_init(void) __asm__("__GLOBAL__sub_I_NativeLegacyDisplay.cpp");
 extern "C" IOService *native_legacy_display_allocate(void);
 extern "C" void native_gop_presenter_static_init(void) __asm__("__GLOBAL__sub_I_NativeGOPPresenter.cpp");
@@ -53,6 +54,106 @@ static bool publishOrMatchWord(IORegistryEntry *entry,const char *key,uint32_t v
 }
 extern "C" {
 volatile uint32_t native_legacy_stage;
+void opd2515_dog_init(void);
+void opd2515_dpu_probe_init(void);
+void opd2515_backlight27_probe(void);
+void opd2515_agx_static_init(void);
+void opd2515_gpu_probe(void);
+int opd2515_buttons_is_screen_off(void);
+bool opd2515_dpu_direct_start(void);
+bool opd2515_dpu_set_fps(uint32_t);
+uint32_t opd2515_dpu_get_fps(void);
+void opd2515_dpu_idle_tick(uint32_t, uint32_t, int);
+extern volatile uint64_t opd2515_ui_touch_abs, opd2515_ui_hid_abs;
+volatile uint64_t opd2515_ui_swap_abs, opd2515_ui_fast_swap_abs;
+volatile uint32_t opd2515_ui_swap_boost;
+
+static bool directRequested() {
+    unsigned mode = 0;
+    return PE_parse_boot_argn("dpu-scanout", &mode, sizeof(mode)) && mode >= 2;
+}
+
+unsigned native_legacy_refresh_hz(void) {
+    if (directRequested()) return opd2515_dpu_get_fps();
+    unsigned hz = 0;
+    PE_parse_boot_argn("vsync", &hz, sizeof(hz));
+    return hz;
+}
+
+// Optional still-picture governor. One owner for the DPU's idle state.
+static void panelIdle(void *, wait_result_t) {
+    for (;;) {
+        const uint64_t touch = __atomic_load_n(&opd2515_ui_touch_abs, __ATOMIC_ACQUIRE);
+        const uint64_t hid = __atomic_load_n(&opd2515_ui_hid_abs, __ATOMIC_ACQUIRE);
+        const uint64_t last = touch > hid ? touch : hid;
+        const uint64_t now = mach_absolute_time();
+        uint64_t ns = 0, idle = 0;
+        absolutetime_to_nanoseconds(now, &ns);
+        absolutetime_to_nanoseconds(now - last, &idle);
+        opd2515_dpu_idle_tick(ns / 1000000, idle / 1000000, opd2515_buttons_is_screen_off());
+        IOSleep(100);
+    }
+}
+
+// Called from the staged framebuffer only after its work-loop timers are ready.
+// That object owns flip/flushed, vblank registration, arm/disarm and teardown.
+bool opd2515_scanout_start(void) {
+    PE_Video v = {};
+    if (!directRequested() || PE_current_console(&v) || v.v_width != 1680 || v.v_height != 2520 ||
+        v.v_rowBytes != 6720 || v.v_depth != 32 || !opd2515_dpu_direct_start()) return false;
+    (void)opd2515_dpu_set_fps(opd2515_dpu_get_fps());
+    unsigned idle = 0;
+    static unsigned started;
+    if (PE_parse_boot_argn("opd-dispidle", &idle, sizeof(idle)) && idle == 1 &&
+        !__atomic_exchange_n(&started, 1u, __ATOMIC_ACQ_REL)) {
+        thread_t thread = nullptr;
+        if (kernel_thread_start(panelIdle, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+    }
+    return true;
+}
+
+// The A829 provides global completion only. Flag bit 0 tells GopFramebuffer
+// to use the global fence for both polling and the interrupt wakeup.
+bool opd2515_gpu_agx_up(void);
+void opd2515_gpu_agx_status(uint32_t *, uint32_t *, uint32_t *, uint32_t *);
+void opd2515_gpu_register_display_wake(void (*)(void *), void *);
+void opd2515_gpu_arm_display_watch(uint32_t, uint32_t, uint32_t, bool);
+void opd2515_gpu_disarm_display_watch(void);
+
+bool native_adreno_fences(uint32_t *issued, uint32_t *retired) {
+    if (!opd2515_gpu_agx_up()) {
+        if (issued) *issued = 0;
+        if (retired) *retired = 0;
+        return true;
+    }
+    opd2515_gpu_agx_status(nullptr, nullptr, issued, retired);
+    return true;
+}
+bool native_adreno_fences_detail(uint32_t *issued, uint32_t *retired, uint32_t *detail) {
+    if (detail) detail[0] = detail[1] = detail[2] = 0;
+    return native_adreno_fences(issued, retired);
+}
+struct NativeAdrenoSurfaceFenceInfo {
+    uint32_t global_submitted, global_retired, ring_done[2], surf_target[2], recovery_epoch, detail_state, flags;
+};
+bool native_adreno_surface_fence(uint64_t, uint64_t, uint64_t, NativeAdrenoSurfaceFenceInfo *info) {
+    if (!info) return false;
+    *info = {};
+    info->flags = 1;
+    if (!opd2515_gpu_agx_up()) return true;
+    opd2515_gpu_agx_status(nullptr, &info->recovery_epoch, &info->global_submitted, &info->global_retired);
+    return true;
+}
+void native_adreno_register_display_wake(void (*cb)(void *), void *ctx) {
+    opd2515_gpu_register_display_wake(cb, ctx);
+}
+void native_adreno_arm_display_watch(uint32_t, uint32_t, uint32_t target, bool) {
+    opd2515_gpu_arm_display_watch(0, 0, target, false);
+}
+void native_adreno_disarm_display_watch(void) {
+    opd2515_gpu_disarm_display_watch();
+}
+
 volatile int native_legacy_meta_status=-1;
 volatile uint32_t native_legacy_init_result,native_legacy_start_result,native_legacy_probe_match;
 volatile uint32_t native_legacy_parent_match,native_legacy_object_size,native_legacy_released;
@@ -259,7 +360,6 @@ extern "C" unsigned native_legacy_prepare_report(char *out,unsigned cap) {
     }
     return at;
 }
-extern "C" void sheng_backlight_display(bool on) __attribute__((weak_import));   // AppleARMBacklight.cpp
 void native_legacy_swap_validation_observed(bool accepted,unsigned reason,const void *request,const void *surface) {
     if(accepted)native_legacy_swap_stage(0);
     if(accepted)native_legacy_swap_accepted_count=native_legacy_swap_accepted_count+1;
@@ -268,8 +368,13 @@ void native_legacy_swap_validation_observed(bool accepted,unsigned reason,const 
     native_legacy_swap_validation_result=accepted;native_legacy_swap_validation_reason=reason;
     native_legacy_swap_request=(uintptr_t)request;native_legacy_swap_surface=(uintptr_t)surface;
     native_legacy_swap_validation_checkpoint(accepted,reason,request,surface);
-    const enum lid_display_state display=lid_display_from_swap(accepted,reason);
-    if(display!=LidDisplaySame && sheng_backlight_display)sheng_backlight_display(display==LidDisplayOn);
+    if (accepted) {
+        const uint64_t now = mach_absolute_time();
+        const uint64_t last = __atomic_exchange_n(&opd2515_ui_swap_abs, now, __ATOMIC_ACQ_REL);
+        uint64_t ns = 0;
+        if (last && now > last) absolutetime_to_nanoseconds(now - last, &ns);
+        if (ns && ns < 20000000ULL) __atomic_store_n(&opd2515_ui_fast_swap_abs, now, __ATOMIC_RELEASE);
+    }
 }
 // Time of the pixel copy into the scanout buffer (counter ticks): swaps completed, last/maximum/sum, for the banner.
 volatile uint64_t native_legacy_copy_n,native_legacy_copy_last,native_legacy_copy_max,native_legacy_copy_sum,native_legacy_copy_bytes_last,native_legacy_copy_bytes_sum;
@@ -502,7 +607,8 @@ void native_legacy_display_probe(void) {
     if(native_legacy_stage)return;
     native_legacy_stage=1;void *handle=OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if(!handle){native_legacy_display_checkpoint();return;}
-    native_legacy_display_static_init();native_gop_presenter_static_init();native_legacy_meta_status=OSMetaClass::postModLoad(handle);
+    native_legacy_display_static_init();native_gop_presenter_static_init();opd2515_backlight_static_init();
+    native_legacy_meta_status=OSMetaClass::postModLoad(handle);
     if(native_legacy_meta_status){native_legacy_display_checkpoint();return;}
     PE_Video video={};native_legacy_stage=2;
     if(PE_current_console(&video) || !video.v_baseAddr || !video.v_width || !video.v_height || video.v_depth!=32
@@ -599,11 +705,25 @@ void busyReport(void *, wait_result_t) {
 }  // namespace
 
 void native_legacy_display_late_probe(void) {
+    static unsigned startedOnce;
+    if (__atomic_exchange_n(&startedOnce, 1u, __ATOMIC_ACQ_REL)) return;
+    opd2515_dog_init();
+    opd2515_dpu_probe_init();
+    if (native_legacy_meta_status == 0) opd2515_backlight27_probe();
     {thread_t thread = nullptr; if (kernel_thread_start(busyReport, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);}
     native_keystore_probe();
     opd2515_input_bridge_start();
     IOService *display=pendingLegacyDisplay;if(!display){native_legacy_display_checkpoint();return;}pendingLegacyDisplay=nullptr;
     native_legacy_surface_status=OSKextLoadKextWithIdentifier("com.apple.iokit.IOSurface");
+    unsigned gpuProbe = 0;
+    if (!native_legacy_surface_status && PE_parse_boot_argn("gpuprobe", &gpuProbe, sizeof(gpuProbe)) && gpuProbe) {
+        if (OSKextLoadKextWithIdentifier("com.apple.iokit.IOGPUFamily") == KERN_SUCCESS) {
+            opd2515_agx_static_init();
+            opd2515_gpu_probe();
+        } else {
+            IOLog("OPD2515: IOGPUFamily unavailable, using CPU presentation\n");
+        }
+    }
     // The IOSurface root service: iOS and iPadOS name it IOCoreSurfaceRoot; macOS leaves it unnamed, so its name is its class,
     // IOSurfaceRoot. IONameMatch takes either.
     OSDictionary *matching=OSDictionary::withCapacity(1);

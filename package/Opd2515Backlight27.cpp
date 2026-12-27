@@ -1,0 +1,196 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// CoreBrightness on 24A446. XN254's nominal SDR curve is in 16.16 nits.
+// DCS transfers run on the DPU's coalescing worker, never on backboardd.
+#include <IOKit/IOService.h>
+#include <IOKit/IOPlatformExpert.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
+#include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSData.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSSymbol.h>
+#include <kern/clock.h>
+#include <pexpert/pexpert.h>
+#include "Opd2515Backlight.h"
+
+extern "C" {
+kern_return_t OSKextLoadKextWithIdentifier(const char *);
+void opd2515_dpu_set_backlight(int pct);
+int opd2515_dpu_get_backlight_pct(void);
+void opd2515_backlight_publish(int pct);
+void opd2515_backlight27_probe(void);
+void opd2515_backlight_set_screen_off(int off);
+extern volatile uint32_t native_legacy_panel_off;
+}
+
+namespace {
+using namespace opd2515_bl;
+IOService *gService;
+IOLock *gLock;
+int gLastPct = 55;
+uint64_t gManualOffUntil = 0;
+constexpr uint32_t kCurve[] = {
+    0, 30u<<16, 36u<<16, 44u<<16, 54u<<16, 66u<<16, 80u<<16, 98u<<16, 120u<<16,
+    147u<<16, 179u<<16, 219u<<16, 268u<<16, 328u<<16, 401u<<16, 491u<<16, kMaxNits<<16
+};
+
+bool number(OSDictionary *d, const char *key, uint32_t value) {
+    OSNumber *n = OSNumber::withNumber(value, 32);
+    const bool ok = n && d->setObject(key, n);
+    OSSafeReleaseNULL(n);
+    return ok;
+}
+
+bool range(OSDictionary *d, const char *key, uint32_t low, uint32_t high, uint32_t value) {
+    OSDictionary *r = OSDictionary::withCapacity(3);
+    const bool ok = r && number(r, "min", low) && number(r, "max", high) &&
+                    number(r, "value", value) && d->setObject(key, r);
+    OSSafeReleaseNULL(r);
+    return ok;
+}
+
+bool publish(IOService *service, int pct) {
+    OSDictionary *params = OSDictionary::withCapacity(3);
+    const uint32_t milli = pct ? milliNits(pct) : 0;
+    const bool ok = params &&
+        range(params, "brightness", 0, kSliderMax, pct ? slider(pct) : 0) &&
+        range(params, "brightness-nits", 0, kCurve[16], (milli / 1000u) << 16) &&
+        range(params, "BrightnessMilliNits", milliNits(kMinPct), milliNits(100), milli) &&
+        service->setProperty("IODisplayParameters", params);
+    OSSafeReleaseNULL(params);
+    return ok;
+}
+
+bool calibrate(IOService *s) {
+    OSDictionary *cal = OSDictionary::withCapacity(6);
+    OSData *table = OSData::withBytes(kCurve, sizeof(kCurve));
+    OSData *peak = OSData::withBytes(&kCurve[16], sizeof(uint32_t));
+    const bool ok = cal && table && peak &&
+        number(cal, "lMinProduct", kCurve[1]) && number(cal, "lMinPanel", kCurve[1]) &&
+        number(cal, "lMidProduct", kCurve[8]) && number(cal, "lMidPanel", kCurve[8]) &&
+        number(cal, "lMaxProduct", kCurve[16]) && number(cal, "lMaxPanel", kCurve[16]) &&
+        s->setProperty("backlight-calibration-parameters", cal) &&
+        s->setProperty("backlight-marketing-table", table) &&
+        s->setProperty("LminProduct", 30ULL, 32) && s->setProperty("LmidProduct", 120ULL, 32) &&
+        s->setProperty("LmaxProduct", peak) && s->setProperty("Built-In", true);
+    OSSafeReleaseNULL(peak);
+    OSSafeReleaseNULL(table);
+    OSSafeReleaseNULL(cal);
+    return ok;
+}
+}
+
+// AppleARMPlatform owns AppleARMBacklight. Resolve its metaclass by name only
+// for the published instance. Keep the compiler's signed arm64e vtable intact.
+class Opd2515Backlight27 final : public IOService {
+    OSDeclareDefaultStructors(Opd2515Backlight27)
+    const OSMetaClass *apple = nullptr;
+public:
+    bool configure(const OSMetaClass *base) {
+        if (!base || !calibrate(this) || !publish(this, gLastPct)) return false;
+        __atomic_store_n(&apple, base, __ATOMIC_RELEASE);
+        if (setProperty("NativeSandboxGrantProcess", "backboardd") &&
+            setProperty("backlight-control", true)) return true;
+        __atomic_store_n(&apple, static_cast<const OSMetaClass *>(nullptr), __ATOMIC_RELEASE);
+        return false;
+    }
+
+    IOReturn setProperties(OSObject *obj) override {
+        OSDictionary *d = OSDynamicCast(OSDictionary, obj);
+        if (!d) return kIOReturnBadArgument;
+        OSNumber *n = OSDynamicCast(OSNumber, d->getObject("brightness-nits"));
+        OSNumber *level = OSDynamicCast(OSNumber, d->getObject("brightness"));
+        if (!n && !level) return kIOReturnSuccess;
+        const int32_t raw = static_cast<int32_t>((n ? n : level)->unsigned32BitValue());
+        const int pct = raw <= 0 ? 0 : static_cast<int>(n ? pctFromFixedNits(raw) : pctFromSlider(raw));
+        IOLockLock(gLock);
+        if (pct == 0) {
+            __atomic_store_n(&native_legacy_panel_off, 1u, __ATOMIC_RELEASE);
+            opd2515_dpu_set_backlight(0);
+            publish(this, 0);
+        } else {
+            const uint32_t off = __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE);
+            if (!off || mach_absolute_time() >= gManualOffUntil) {
+                gLastPct = pct;
+                if (off) {
+                    gManualOffUntil = 0;
+                    __atomic_store_n(&native_legacy_panel_off, 0u, __ATOMIC_RELEASE);
+                }
+                opd2515_dpu_set_backlight(pct);
+            }
+        }
+        IOLockUnlock(gLock);
+        return kIOReturnSuccess;
+    }
+};
+
+Opd2515Backlight27::MetaClass Opd2515Backlight27::gMetaClass;
+const OSMetaClass * const Opd2515Backlight27::metaClass = &gMetaClass;
+const OSMetaClass * const Opd2515Backlight27::superClass = &IOService::gMetaClass;
+Opd2515Backlight27::Opd2515Backlight27(const OSMetaClass *meta) : IOService(meta) {}
+Opd2515Backlight27::~Opd2515Backlight27() {}
+const OSMetaClass *Opd2515Backlight27::getMetaClass() const {
+    const OSMetaClass *base = __atomic_load_n(&apple, __ATOMIC_ACQUIRE);
+    return base ? base : &gMetaClass;
+}
+OSMetaClassConstructorInit(Opd2515Backlight27, IOService, )
+OSDefineDefaultStructors(Opd2515Backlight27, IOService)
+
+extern "C" void opd2515_backlight_publish(int pct) {
+    if (!gLock) return;
+    IOLockLock(gLock);
+    if (gService && !__atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) &&
+        pct == opd2515_dpu_get_backlight_pct()) publish(gService, pct);
+    IOLockUnlock(gLock);
+}
+
+extern "C" void opd2515_backlight_set_screen_off(int off) {
+    if (!gLock) return;
+    IOLockLock(gLock);
+    if (off) {
+        uint64_t grace = 0;
+        nanoseconds_to_absolutetime(800000000ULL, &grace);
+        gManualOffUntil = mach_absolute_time() + grace;
+    } else {
+        gManualOffUntil = 0;
+    }
+    __atomic_store_n(&native_legacy_panel_off, off ? 1u : 0u, __ATOMIC_RELEASE);
+    const int targetPct = off ? 0 : (gLastPct > 0 ? gLastPct : 55);
+    opd2515_dpu_set_backlight(targetPct);
+    if (gService) publish(gService, targetPct);
+    IOLockUnlock(gLock);
+}
+
+extern "C" void opd2515_backlight27_probe(void) {
+    unsigned enabled = 0;
+    if (!PE_parse_boot_argn("backlight", &enabled, sizeof(enabled)) || !enabled || gLock) return;
+    gLock = IOLockAlloc();
+    if (!gLock) return;
+    const int cur = opd2515_dpu_get_backlight_pct();
+    gLastPct = cur > 0 ? cur : 55;
+    IOService *provider = IOService::getPlatform();
+    const OSSymbol *name = OSSymbol::withCStringNoCopy("AppleARMBacklight");
+    const OSMetaClass *base = name ? OSMetaClass::getMetaClassWithName(name) : nullptr;
+    if (name && !base) {
+        const kern_return_t kr = OSKextLoadKextWithIdentifier("com.apple.driver.AppleARMPlatform");
+        base = OSMetaClass::getMetaClassWithName(name);
+        IOLog("OPD2515: AppleARMPlatform load=%#x AppleARMBacklight=%s\n", kr, base ? "found" : "MISSING");
+    }
+    OSSafeReleaseNULL(name);
+    if (!base || !provider) {
+        IOLog("OPD2515: AppleARMBacklight unavailable, retaining button control only\n");
+        return;
+    }
+    auto *bl = new Opd2515Backlight27;
+    bool attached = false, started = false;
+    if (bl && bl->init() && (attached = bl->attach(provider)) &&
+        (started = bl->start(provider)) && bl->configure(base)) {
+        gService = bl; // Boot lifetime, like the built-in panel.
+        bl->registerService();
+        IOLog("OPD2515: Backlight27 registered (pct=%d)\n", gLastPct);
+        return;
+    }
+    if (started) bl->stop(provider);
+    if (attached) bl->detach(provider);
+    OSSafeReleaseNULL(bl);
+}

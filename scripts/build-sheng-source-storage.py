@@ -42,6 +42,18 @@ def weak_defaults(source):
         if not (line.startswith('extern ') and line.endswith('__attribute__((weak_import));')):
             continue
         decl = line[len('extern '):-len('__attribute__((weak_import));')].replace('__attribute__((weak_import))', '').strip()
+        # The OPD2515 archive links these providers unconditionally. In particular,
+        # a second native_ufs_part_read must never intercept the ESP loader.
+        owned = re.search(r'\b(?:native_(?:ufs|legacy|hid_input|gop_wait|touch_edge|staged_union)_\w+|'
+                          r'boot_(?:cache|diag|reset|ui_trace|kcpu|stuck)_\w+|'
+                          r'native_touch_hid_multi|native_iokit_busy_text|boot_progress_ext|'
+                          r'armcpu_stats_row|armcpu_sleep_stats|sheng_sigp_recovered|'
+                          r'native_data_(?:write_back|persist_\w+)|cs_native4k_ready_blobs|'
+                          r'native_gpu_addon_(?:files|written|same|failed|error)|'
+                          r'native_(?:gpu_addon[23]?|cryptex_os)_(?:stage|status)|'
+                          r'native_(?:gestalt_cache|ls_store)_status|native_staged_apps_\w+)\b', decl)
+        if owned:
+            continue
         call = re.match(r'^(.*?[\s*])([A-Za-z_]\w*)\s*\((.*)\)$', decl)
         if call and '(*' not in decl.split(call.group(2))[0]:
             ret = call.group(1).strip()
@@ -241,6 +253,8 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
         command = build.compile_command(record, source, output, includes, flags)
         if source == base:
             command.append('-Wno-error')
+        if source.name == 'NativeUfs.cpp':
+            command.append('-DOPD2515_HAS_DPU_PROBE=1')
         result = subprocess.run(command, cwd=record['directory'], text=True,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         (out / (source.stem + '.command.json')).write_text(json.dumps(command, indent=2) + '\n')

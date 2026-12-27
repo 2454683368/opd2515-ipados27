@@ -311,6 +311,7 @@ extern "C" uint8_t *native_ufs_extra_va;
 extern "C" volatile uint32_t native_ufs_extra_uncached;
 extern "C" volatile uint32_t native_ufs_extra_iova, native_ufs_extra_bytes;
 extern "C" volatile uint32_t native_ufs_extra_atos[8];
+#if !defined(OPD2515_HAS_DPU_PROBE)
 extern "C" volatile uint32_t native_ufs_dpu_smmu[24];
 extern "C" volatile uint32_t native_ufs_dpu_state;
 extern "C" volatile uint32_t native_ufs_dpu_check[8];
@@ -400,6 +401,7 @@ static void dpuEnable (uintptr_t smmu, uintptr_t cb, uint32_t bank, uint32_t old
   gDpuTables = l1; gDpuCb = cb;
   native_ufs_dpu_state = 0x80000000U | bank;
 }
+#endif // !OPD2515_HAS_DPU_PROBE
 static uintptr_t gExtraSmmu, gExtraCb;
 static unsigned gExtraBank;
 
@@ -1678,6 +1680,7 @@ static bool hostBringUp (const char **why)
     }
     native_ufs_extra_stream = 0x80000000U | extraReport[0];
   }
+#if !defined(OPD2515_HAS_DPU_PROBE)
   // The display's streams (dpu=2 or more, or dpu-scanout), read here for the same reason: what the boot loader left for 0x1c00 and 0x1c02 (`iommus =
   // <&apps_smmu 0x1c00 0x2>`), the first step of letting the display fetch the compositor's pages. Nothing is written.
   uint32_t dpu = 0, scanout = 0;
@@ -1723,6 +1726,7 @@ static bool hostBringUp (const char **why)
       native_ufs_dpu_state = 0xdead0001U;
     }
   }
+#endif // !OPD2515_HAS_DPU_PROBE
   uint32_t idr1 = read32 (gHost.smmu, 0x24);
   gUfsSmmuBank = report[0] >> 16;
   gHost.cb = gHost.smmu + ((1U << (((idr1 >> 28) & 7) + 1)) + gUfsSmmuBank) * 4096;
@@ -2031,11 +2035,12 @@ extern "C" volatile uint32_t native_ufs_extra_atos[8] = { 0, 0, 0, 0 };
 // [1] sCR0, [2] IDR0, [3] IDR1; for 0x1c00 at [4] and 0x1c02 at [13]: group | bank << 16 (all ones: no match), SMR, S2CR, CBAR, CBA2R, SCTLR,
 // TTBR0 low, high, TCR; [22], [23] the two banks' FSR.
 extern "C" volatile uint32_t native_ufs_dpu_smmu[24] = {};
+// TTBR0 low and TCR read back, FSR before and after the 50 ms watch, FAR low and high and FSYNR0 of the first fault, us watched.
+extern "C" volatile uint32_t native_ufs_dpu_check[8] = {};
+#if !defined(OPD2515_HAS_DPU_PROBE)
 // The display bank's stage 1 (dpu-scanout): bit 31 on, low bits the bank; 0xdead000n the step that refused it (1 bank not as expected,
 // 2 no memory, 3 the bank ignored the table registers, 4 TLB sync timeout, 5 the display's fetches faulted with translation on).
 extern "C" volatile uint32_t native_ufs_dpu_state = 0;
-// TTBR0 low and TCR read back, FSR before and after the 50 ms watch, FAR low and high and FSYNR0 of the first fault, us watched.
-extern "C" volatile uint32_t native_ufs_dpu_check[8] = {};
 // The display bank's SCTLR (reg 0) or FSR (reg 1) now, for the log; all ones before the bank was touched.
 extern "C" uint32_t native_ufs_dpu_live (unsigned reg)
 {
@@ -2059,6 +2064,13 @@ extern "C" uint32_t native_ufs_dpu_map (unsigned slot, const uint64_t *pages, un
   IOLockUnlock (gDpuLock);
   return synced ? kDpuWindow + slot * kDpuSlotBytes : 0;
 }
+#else
+extern "C" uint32_t native_ufs_dpu_live (unsigned reg)
+{
+  (void) reg;
+  return 0xffffffffU;
+}
+#endif // !OPD2515_HAS_DPU_PROBE
 
 extern "C" int native_ufs_part_find (const char *name, uint32_t *lun, uint64_t *first, uint64_t *blocks)
 {

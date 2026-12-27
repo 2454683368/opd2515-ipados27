@@ -1,10 +1,12 @@
 # Board-specific XNU 12377 (arm64e) patch series for OPD2515.
 # Applies the Darwin 26 OS patches directly while omitting upstream
 # zzz-boot-progress.patch, whose bsd_init.c context depends on sheng-platform-power.patch.
+# opd2515-framebuffer-console.patch is intentionally omitted from Wave 3 onward so normal
+# iPadOS 27 graphics boots cleanly without kernel text scrolling over SpringBoard
+# (use on-demand boot-arg vc-text=1 via opd2515-verbose-text-console.patch for debug).
 arch:../../../patches/xnu-12377/darwin26-syscalls.patch
 arch:../../../patches/xnu-12377/darwin26-kpi.patch
 arch:../../../patches/xnu-12377/darwin26-shared-region.patch
-opd2515-framebuffer-console.patch
 opd2515-ramoops-console.patch
 opd2515-smp-report.patch
 opd2515-source-storage.patch
@@ -18,3 +20,9 @@ opd2515-early-panic-backtrace.patch
 opd2515-payload-radix-root.patch
 opd2515-memwired-booter-size.patch
 opd2515-arm-crypto-isar0.patch
+opd2515-window-memory-excluded-ranges.patch
+opd2515-window-outside-memory-adoption.patch
+opd2515-appsync-runtime.patch
+opd2515-appsync-user-trust.patch
+0048-opd2515-early-watchdog.patch
+opd2515-gpupool-device-pager-close.patch

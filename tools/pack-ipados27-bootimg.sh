@@ -18,6 +18,8 @@ mkdir -p "$OUT_DIR"
 KERNEL=${1:-"$OUT_DIR/kernel.macho"}
 VROOT=${UNIXNU_VROOT:-"$OUT_DIR/root-policies.bin"}
 DATA_SEED=${UNIXNU_DATA_SEED:-"$OUT_DIR/scratch-data.img"}
+GPU_ADDON=${UNIXNU_GPU_ADDON:-""}
+TRUSTCACHE_IN=${UNIXNU_TRUSTCACHE:-""}
 UNIXNU_EFI=${UNIXNU_EFI:-"$OUT_DIR/UniXNU-bds.efi"}
 DARWINBOOT_EFI=${DARWINBOOT_EFI:-"$OUT_DIR/DarwinBoot.efi"}
 IPSW_DIR=${UNIXNU_IPSW_DIR:-"$UNIXNU/out/ipsw/24A446"}
@@ -28,7 +30,7 @@ if [ -z "$SEED" ]; then
   exit 1
 fi
 
-DEFAULT_ARGS="-v serial=3 debug=0x14e vc-text=1 cpus=8 smp=1 armcpu-self-ipi=1 use_contiguous_hint=0 kt_fixed_zones=120 -no_slto_panic sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 disable-watchdogd=1 lite=1 native-source-storage=1 native-ufs-root=1 native-ufs-diagnostics=1 data-persist=2 owner-staged-apps=1 owner-dataprotect=1 offline-mobile-graphics-load=1 offline-legacy-register=1 offline-legacy-gop=1 offline-legacy-unit-scale=2 offline-legacy-pm=1 offline-legacy-validate=1 offline-legacy-transfer=1 offline-legacy-cpu-present=1 offline-legacy-phase=4 fb-bgra=1 tu-cb=0 offline-key-events=1 aks=1 aks-sls=3 usbcon=2 offline-hid-input=1 offline-hid-home=1 touchprobe=2 touchspi=20 touch-hid=1 buttons=1"
+DEFAULT_ARGS="cpus=8 smp=1 armcpu-self-ipi=1 armcpu-edge=1 use_contiguous_hint=0 kt_fixed_zones=120 -no_slto_panic sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 disable-watchdogd=1 lite=1 reclaim-bs=1 outside-splash-tail=0 native-source-storage=1 native-ufs-root=1 data-persist=2 log=1 owner-staged-apps=1 owner-dataprotect=1 appsync=1 no-lc=1 ci-mps=0 offline-mobile-graphics-load=1 offline-mobile-graphics-client=1 offline-legacy-register=1 offline-legacy-gop=1 offline-legacy-unit-scale=2 offline-legacy-pm=1 offline-legacy-validate=1 offline-legacy-transfer=1 offline-legacy-cpu-present=1 offline-legacy-phase=4 dpu-scanout=2 opd-dispidle=1 vsync=120 vsync-fixed=1 ca-triple-buffer=1 fb-gpu=1 fb-bgra=1 tu-cb=0 gpu-addon=1 gpuprobe=199 backlight=1 offline-key-events=1 aks=1 aks-sls=3 usbcon=1 opd-dog=1 offline-hid-input=1 offline-hid-home=1 touchprobe=2 touchspi=20 touch-hid=1 buttons=1"
 KERNEL_ARGS=${UNIXNU_KERNEL_ARGS:-"$DEFAULT_ARGS"}
 
 if [ "${#KERNEL_ARGS}" -ge 1020 ]; then
@@ -47,6 +49,8 @@ HAS_VROOT=0
 [ -f "$VROOT" ] && HAS_VROOT=1
 HAS_DATA=0
 [ -f "$DATA_SEED" ] && HAS_DATA=1
+HAS_ADDON=0
+[ -n "$GPU_ADDON" ] && [ -f "$GPU_ADDON" ] && HAS_ADDON=1
 if [ "${ALLOW_INCOMPLETE:-0}" != "1" ]; then
   if [ "$HAS_VROOT" != "1" ] || [ "$HAS_DATA" != "1" ]; then
     echo "error: full native iPadOS 27 bootimg requires both root-policies.bin (found=$HAS_VROOT) and scratch-data.img (found=$HAS_DATA); set ALLOW_INCOMPLETE=1 to override" >&2
@@ -57,32 +61,35 @@ fi
 echo "== 1. Compiling hardware.dtb"
 dtc -I dts -O dtb -i "$SOC/dts" -o "$OUT_DIR/hardware.dtb" "$DEV/dts/opd2515.dts"
 
-echo "== 2. Generating kernel.macho.adt (vroot=$HAS_VROOT data=$HAS_DATA)"
+echo "== 2. Generating kernel.macho.adt (vroot=$HAS_VROOT data=$HAS_DATA addon=$HAS_ADDON)"
 PYTHONPATH="$UNIXNU/scripts" python3 - "$OUT_DIR/hardware.dtb" \
   "$UNIXNU/profiles/os/ipados-27.0.1-24A446/profile.toml" \
-  "$DEV/board.toml" "$SEED" "$HAS_DATA" "$HAS_VROOT" "$OUT_DIR/kernel.macho.adt" <<'PY'
+  "$DEV/board.toml" "$SEED" "$HAS_DATA" "$HAS_VROOT" "$HAS_ADDON" "$OUT_DIR/kernel.macho.adt" <<'PY'
 import sys, tomllib
 from pathlib import Path
 from unixnu.devicetree import generate
 from unixnu.profiles import merge
 
-dtb, os_prof, board, seed, has_data, has_vroot, out = sys.argv[1:]
+dtb, os_prof, board, seed, has_data, has_vroot, has_addon, out = sys.argv[1:]
 cfg = merge(tomllib.loads(Path(os_prof).read_text()), tomllib.loads(Path(board).read_text()))
 blob = generate(
     Path(dtb), cfg,
     unique_chip_id=seed,
     data=(has_data == "1"),
     trust=True,
-    addon=False,
+    addon=(has_addon == "1"),
     root_policies=(has_vroot == "1"),
 )
 Path(out).write_bytes(blob)
-print(f"ADT: {out} ({len(blob)} bytes, data={has_data}, vroot={has_vroot})")
+print(f"ADT: {out} ({len(blob)} bytes, data={has_data}, vroot={has_vroot}, addon={has_addon})")
 PY
 
 echo "== 3. Bundling v2 TrustCache"
 TC="$OUT_DIR/kernel.macho.trustcache"
-if [ ! -f "$TC" ]; then
+if [ -n "$TRUSTCACHE_IN" ] && [ -f "$TRUSTCACHE_IN" ]; then
+  cp -f "$TRUSTCACHE_IN" "$TC"
+  echo "Using runtime owner trustcache bundle: $TRUSTCACHE_IN ($(stat -f%z "$TC" 2>/dev/null || stat -c%s "$TC") B)"
+elif [ ! -f "$TC" ]; then
   TC_FILES=()
   while IFS= read -r f; do
     TC_FILES+=("$f")
@@ -140,13 +147,13 @@ type = "action"
 action = "exit"
 TOML
 
-echo "== 6. Packing 208 MiB FAT32 payload-ipados27.img"
+echo "== 6. Packing 256 MiB FAT32 payload-ipados27.img"
 PAYLOAD="$OUT_DIR/payload-ipados27.img"
 rm -f "$PAYLOAD"
 python3 - "$PAYLOAD" <<'PY'
 import sys
 with open(sys.argv[1], "wb") as f:
-    f.truncate(208 * 1024 * 1024)
+    f.truncate(256 * 1024 * 1024)
 PY
 mformat -i "$PAYLOAD" -F -v OPD2515 ::
 mmd -i "$PAYLOAD" ::/EFI ::/EFI/UniXNU ::/EFI/UniXNU/Drivers ::/EFI/UniXNU/Payloads
@@ -155,6 +162,10 @@ mcopy -i "$PAYLOAD" "$DARWINBOOT_EFI" ::/EFI/UniXNU/Drivers/DarwinBoot.efi
 mcopy -i "$PAYLOAD" "$STAGE_KERNEL" ::/EFI/UniXNU/Payloads/kernel.macho
 mcopy -i "$PAYLOAD" "$OUT_DIR/kernel.macho.adt" ::/EFI/UniXNU/Payloads/kernel.macho.adt
 mcopy -i "$PAYLOAD" "$TC" ::/EFI/UniXNU/Payloads/kernel.macho.trustcache
+if [ "$HAS_ADDON" = "1" ]; then
+  cp -f "$GPU_ADDON" "$OUT_DIR/kernel.macho.gpuaddon"
+  mcopy -i "$PAYLOAD" "$OUT_DIR/kernel.macho.gpuaddon" ::/EFI/UniXNU/Payloads/kernel.macho.gpuaddon
+fi
 if [ "$HAS_VROOT" = "1" ]; then
   mcopy -i "$PAYLOAD" "$VROOT" ::/EFI/UniXNU/Payloads/kernel.macho.vroot
 fi
