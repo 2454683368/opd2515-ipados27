@@ -23,10 +23,10 @@ on:
         type: string
         default: "46e733132a52b16fb92f12802cfbe244814e6f2b"
       runner:
-        description: "GitHub Actions macOS runner image"
+        description: "GitHub Actions macOS runner image (macos-26 / Xcode 26.6 required for 24A446 XnuPrelink)"
         type: choice
-        options: ["macos-15", "macos-15-intel", "macos-26"]
-        default: "macos-15"
+        options: ["macos-26"]
+        default: "macos-26"
       build_bootimg:
         description: "Also build UniXNU-bds.efi, DarwinBoot.efi, and boot-ipados27.img"
         type: boolean
@@ -36,7 +36,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: opd2515-ipados27-${{ github.ref }}-${{ inputs.runner || 'macos-15' }}
+  group: opd2515-ipados27-${{ github.ref }}-${{ inputs.runner || 'macos-26' }}
   cancel-in-progress: true
 
 env:
@@ -50,20 +50,21 @@ defaults:
 
 jobs:
   build:
-    runs-on: ${{ inputs.runner || 'macos-15' }}
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 240
     env:
       UNIXNU_IPSW_JOBS: 16
       GITHUB_TOKEN: ${{ github.token }}
       UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
     steps:
-      - name: Select newest Xcode 26 SDK
+      - name: Select Xcode 26.6 SDK (required for 24A446 XnuPrelink)
         run: |
-          if [ -d /Applications/Xcode_26.6.app/Contents/Developer ]; then
-            XCODE_DIR=/Applications/Xcode_26.6.app/Contents/Developer
-          else
-            XCODE_DIR=$(ls -d /Applications/Xcode_26*.app/Contents/Developer /Applications/Xcode*.app/Contents/Developer 2>/dev/null | sort -V | tail -n 1)
+          if [ ! -d /Applications/Xcode_26.6.app/Contents/Developer ]; then
+            echo "error: /Applications/Xcode_26.6.app is required for 24A446 XnuPrelink; available Xcodes:" >&2
+            ls -d /Applications/Xcode*.app 2>/dev/null >&2 || true
+            exit 1
           fi
+          XCODE_DIR=/Applications/Xcode_26.6.app/Contents/Developer
           echo "DEVELOPER_DIR=$XCODE_DIR" >> "$GITHUB_ENV"
           echo "Selected DEVELOPER_DIR=$XCODE_DIR"
 
@@ -90,6 +91,11 @@ jobs:
             echo "Applying $(basename "$p")"
             git apply --check "$p"
             git apply "$p"
+          done
+          for p in ../device/patches/xnuprelink/*.patch; do
+            echo "Applying XnuPrelink $(basename "$p")"
+            git -C kits/XnuPrelink apply --check "$GITHUB_WORKSPACE/device/patches/xnuprelink/$(basename "$p")"
+            git -C kits/XnuPrelink apply "$GITHUB_WORKSPACE/device/patches/xnuprelink/$(basename "$p")"
           done
 
       - uses: actions/setup-python@v5
@@ -120,9 +126,9 @@ jobs:
       - name: Restore cached XNU build outputs (per-runner Xcode version)
         uses: actions/cache@v4
         with:
-          key: opd2515-xnu-v2-${{ inputs.runner || 'macos-15' }}-${{ hashFiles('device/board.toml', 'device/configs/*', 'device/feeds.toml', 'device/patches/**', 'device/soc/**') }}-${{ github.run_id }}
+          key: opd2515-xnu-v3-${{ inputs.runner || 'macos-26' }}-${{ hashFiles('device/board.toml', 'device/configs/*', 'device/feeds.toml', 'device/patches/**', 'device/soc/**') }}-${{ github.run_id }}
           restore-keys: |
-            opd2515-xnu-v2-${{ inputs.runner || 'macos-15' }}-
+            opd2515-xnu-v3-${{ inputs.runner || 'macos-26' }}-
           path: |
             UniXNU/out/opd2515/ipados-27.0.1-24A446/opd2515_ipados27/tree/.cache/xnu-work
             UniXNU/out/opd2515/ipados-27.0.1-24A446/opd2515_ipados27/tree/.cache/fakeroot
@@ -214,6 +220,29 @@ jobs:
             done
             exit 1
           fi
+          echo "=== PRELINK QUALITY GATE ==="
+          cat out/opd2515/ipados-27.0.1-24A446/opd2515_ipados27/logs/prelink.log
+          python3 - out/opd2515/ipados-27.0.1-24A446/opd2515_ipados27/kernel/kernel.json <<'PY'
+          import json, sys
+          from pathlib import Path
+          j = json.loads(Path(sys.argv[1]).read_text())
+          stubbed = j['stubbed']
+          missing = j['missing']
+          slide = int(str(j['collection_slide']), 0)
+          total_stubbed = sum(len(v) for v in stubbed.values())
+          total_missing = sum(len(v) for v in missing.values())
+          forbidden_orig = (0xfffffe000b4424c4, 0xfffffe000ad94128, 0xfffffe000ad94e9c)
+          forbidden = {f'{a + slide:#x}' for a in forbidden_orig}
+          bad = {k: sorted(forbidden & set(v)) for k, v in stubbed.items() if forbidden & set(v)}
+          print(f'Prelink gate: total_stubbed={total_stubbed} (limit=20), total_missing={total_missing} (limit=2), forbidden_hits={bad}')
+          if bad:
+              raise SystemExit(f'FAIL: critical 24A446 functions still stubbed: {bad}')
+          if total_missing > 2:
+              raise SystemExit(f'FAIL: unexpected unresolved closure references ({total_missing} > 2): {missing}')
+          if total_stubbed > 20:
+              raise SystemExit(f'FAIL: too many stubbed functions ({total_stubbed} > 20); Xcode mismatch?')
+          print('PRELINK QUALITY GATE PASSED!')
+          PY
 
       - name: Build BDS UniXNU.efi and standalone DarwinBoot.efi
         id: efi

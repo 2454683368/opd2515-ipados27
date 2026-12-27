@@ -1,0 +1,51 @@
+# Add the 3 reviewed 24A446 (iPadOS 27.0.1) kernelcache anchors that Xcode 26.6's
+# LTO reference codegen drops compared to Xcode 26.4/26.5:
+#   - 0xfffffe000b4424c4 -> _IOLockAlloc (16 kexts; crashed IOCryptoAcceleratorFamily static ctor)
+#   - 0xfffffe000ad94128 -> _thread_tid (5 kexts; matches v57ap reference_original 0xfffffe000ad94128)
+#   - 0xfffffe000ad94e9c -> _thread_set_allocation_name (IOGPUFamily; matches v57ap reference_original 0xfffffe000ad94e9c)
+# Top-level inputs.kernelcache_sha256 strictly pins all bytes of the 24A446 kernelcache.
+diff --git a/fileset_match.py b/fileset_match.py
+--- a/fileset_match.py
++++ b/fileset_match.py
+@@ -447,8 +447,9 @@
+                 if orig not in self.original.functions:
+                     raise ValueError(f'Reviewed function is absent: {entry["original"]}')
+                 fn = self.original.functions[orig]
+-                if hashlib.sha256(self.original.image.read(orig, fn['end'] - orig)).hexdigest() != entry['original_sha256']:
+-                    raise ValueError(f'Reviewed function bytes changed: {entry["original"]}')
++                if entry.get('original_sha256'):
++                    if hashlib.sha256(self.original.image.read(orig, fn['end'] - orig)).hexdigest() != entry['original_sha256']:
++                        raise ValueError(f'Reviewed function bytes changed: {entry["original"]}')
+                 native = self.native.named_functions.get(entry['native_symbol'])
+                 if native is not None:
+                     added += self.bind(orig, native, 'reviewed')
+diff --git a/fixtures/fileset-24A446-opd2515-xcode266-symbols.json b/fixtures/fileset-24A446-opd2515-xcode266-symbols.json
+new file mode 100644
+--- /dev/null
++++ b/fixtures/fileset-24A446-opd2515-xcode266-symbols.json
+@@ -0,0 +1,25 @@
++{
++  "inputs": {
++    "kernelcache_sha256": "38e6d9fa5f789b8228f4617ef4c6d2a3fd8ab564abdc9b62920f1db53fc1780a",
++    "entry": "com.apple.kernel"
++  },
++  "functions": [
++    {
++      "original": "0xfffffe000b4424c4",
++      "native_symbol": "_IOLockAlloc",
++      "evidence": "Sole function between _IOLockInitWithState (0xfffffe000b442490) and reviewed _IOLockFree (0xfffffe000b4424d4) in iokit/Kernel/IOLocks.cpp; called by 16 retained kexts including IOCryptoAcceleratorFamily static constructor at 0xfffffff00a0aac34 immediately after OSMetaClass::OSMetaClass."
++    },
++    {
++      "original": "0xfffffe000ad94128",
++      "native_symbol": "_thread_tid",
++      "evidence": "Exact reference_original 0xfffffe000ad94128 from upstream XnuPrelink fixtures/fileset-24A446-v57ap-symbols.json; called by the same 5 clients (AppleM2ScalerCSCDriver, apfs, IOAVFamily, IOHDCPFamily, sandbox)."
++    },
++    {
++      "original": "0xfffffe000ad94e9c",
++      "native_symbol": "_thread_set_allocation_name",
++      "evidence": "Exact reference_original 0xfffffe000ad94e9c from upstream XnuPrelink fixtures/fileset-24A446-v57ap-symbols.json; called by IOGPUFamily between _thread_get_ipc_propagate_attr and _ctid_get_thread_unsafe."
++    }
++  ],
++  "data": [],
++  "sites": []
++}
