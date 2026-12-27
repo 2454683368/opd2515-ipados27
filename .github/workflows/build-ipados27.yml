@@ -130,9 +130,18 @@ jobs:
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
             export PATH="$HOME/.cargo/bin:$PATH"
           fi
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          RUSTUP_DIR="$(dirname "$(command -v rustup)")"
+          if [ -x "$HOME/.cargo/bin/cargo" ]; then
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          elif [ -x "$RUSTUP_DIR/cargo" ]; then
+            echo "$RUSTUP_DIR" >> "$GITHUB_PATH"
+            export PATH="$RUSTUP_DIR:$PATH"
+          fi
           rustup toolchain install 1.98.0 --profile minimal --component rust-src
           rustup run 1.98.0 rustc --version
+          which cargo
+          cargo +1.98.0 --version
 
       - name: Restore cached UniXNU feeds and IPSW inputs (runner-agnostic)
         uses: actions/cache@v4
@@ -146,9 +155,10 @@ jobs:
             UniXNU/out/ipsw
 
       - name: Restore cached XNU build outputs (per-runner Xcode version)
-        uses: actions/cache@v4
+        id: xnu-cache
+        uses: actions/cache/restore@v4
         with:
-          key: opd2515-xnu-v4-${{ inputs.runner || 'macos-26' }}-${{ inputs.core_ref }}-${{ hashFiles('device/board.toml', 'device/configs/*', 'device/feeds.toml', 'device/patches/**', 'device/soc/**') }}-${{ github.run_id }}
+          key: opd2515-xnu-v4-${{ inputs.runner || 'macos-26' }}-${{ inputs.core_ref }}-${{ hashFiles('device/board.toml', 'device/configs/*', 'device/feeds.toml', 'device/patches/**', 'device/soc/**') }}
           restore-keys: |
             opd2515-xnu-v4-${{ inputs.runner || 'macos-26' }}-${{ inputs.core_ref }}-
           path: |
@@ -266,6 +276,16 @@ jobs:
           print('PRELINK QUALITY GATE PASSED!')
           PY
 
+      - name: Save XNU build outputs cache
+        if: steps.xnu-cache.outputs.cache-hit != 'true' && steps.kernel.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          key: opd2515-xnu-v4-${{ inputs.runner || 'macos-26' }}-${{ inputs.core_ref }}-${{ hashFiles('device/board.toml', 'device/configs/*', 'device/feeds.toml', 'device/patches/**', 'device/soc/**') }}
+          path: |
+            UniXNU/out/opd2515/ipados-27.0.1-24A446/opd2515_ipados27/tree/.cache/xnu-work
+            UniXNU/out/opd2515/ipados-27.0.1-24A446/opd2515_ipados27/tree/.cache/fakeroot
+            UniXNU/out/opd2515/ipados-27.0.1-24A446/opd2515_ipados27/tree/build/xnu
+
       - name: Build BDS UniXNU.efi and standalone DarwinBoot.efi
         id: efi
         if: inputs.build_bootimg
@@ -316,23 +336,23 @@ jobs:
               exit 1
             fi
             mkdir -p "$CACHE_DIR"
-            python3 - "$RT_DIR/generated.json" "$RT_DIR" "$CACHE_DIR" <<'PY'
-            import json, shutil, sys
-            from pathlib import Path
-            gen = json.loads(Path(sys.argv[1]).read_text())
-            rt_dir, cache_dir = Path(sys.argv[2]), Path(sys.argv[3])
-            addon = Path(gen['gpu_addon'])
-            trust = Path(gen['trust_cache'])
-            assert addon.is_file(), f'Missing generated gpu_addon: {addon}'
-            assert trust.is_file(), f'Missing generated trust_cache: {trust}'
-            print(f'Resolved runtime outputs: gpu_addon={addon.name} ({addon.stat().st_size} B), trust_cache={trust.name} ({trust.stat().st_size} B)')
-            shutil.copyfile(addon, cache_dir / 'gpuaddon.bin')
-            shutil.copyfile(trust, cache_dir / 'owner-trust.bundle')
-            if addon.resolve() != (rt_dir / 'gpuaddon.bin').resolve():
-                shutil.copyfile(addon, rt_dir / 'gpuaddon.bin')
-            if trust.resolve() != (rt_dir / 'owner-trust.bundle').resolve():
-                shutil.copyfile(trust, rt_dir / 'owner-trust.bundle')
-            PY
+            python3 -c '
+          import json, shutil, sys
+          from pathlib import Path
+          gen = json.loads(Path(sys.argv[1]).read_text())
+          rt_dir, cache_dir = Path(sys.argv[2]), Path(sys.argv[3])
+          addon = Path(gen["gpu_addon"])
+          trust = Path(gen["trust_cache"])
+          assert addon.is_file(), f"Missing generated gpu_addon: {addon}"
+          assert trust.is_file(), f"Missing generated trust_cache: {trust}"
+          print(f"Resolved runtime outputs: gpu_addon={addon.name} ({addon.stat().st_size} B), trust_cache={trust.name} ({trust.stat().st_size} B)")
+          shutil.copyfile(addon, cache_dir / "gpuaddon.bin")
+          shutil.copyfile(trust, cache_dir / "owner-trust.bundle")
+          if addon.resolve() != (rt_dir / "gpuaddon.bin").resolve():
+              shutil.copyfile(addon, rt_dir / "gpuaddon.bin")
+          if trust.resolve() != (rt_dir / "owner-trust.bundle").resolve():
+              shutil.copyfile(trust, rt_dir / "owner-trust.bundle")
+          ' "$RT_DIR/generated.json" "$RT_DIR" "$CACHE_DIR"
             if [ -d "$TREE_DIR/.cache/appsync-signer" ]; then
               rm -rf "$CACHE_DIR/appsync-signer"
               cp -R "$TREE_DIR/.cache/appsync-signer" "$CACHE_DIR/appsync-signer"
