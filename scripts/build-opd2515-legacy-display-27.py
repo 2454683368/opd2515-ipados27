@@ -197,7 +197,7 @@ def compile_cpp(src, dst, extra=(), prepend=()):
             cmd.append(value)
         i += 1
     cmd += ['-Wall', '-Wextra', '-Werror', '-Wno-unknown-warning-option', '-Wno-unused-parameter', '-Wno-unnecessary-virtual-specifier', '-Wno-c99-designator',
-            '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion', '-I', str(ROOT / '.cache/xnu-work/osfmk'),
+            '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion', '-Wno-deprecated-anon-enum-enum-conversion', '-I', str(ROOT / '.cache/xnu-work/osfmk'),
             '-mgeneral-regs-only', '-I', str(KITS), '-I', str(KITS / 'qcom'), '-I', str(OUT), *extra]
     run(cmd, cwd=r['directory'])
 
