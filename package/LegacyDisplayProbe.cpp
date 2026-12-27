@@ -662,14 +662,14 @@ void reportConfigThreads() {
     }
 }
 void busyReport(void *, wait_result_t) {
-    char last[400] = "";
+    char last[192] = "";
     unsigned same = 0;
     bool threadsShown = false;
     for (unsigned round = 1; round <= 60; ++round) {
         IOSleep(10000);
         IOService *root = IOService::getServiceRoot();
         const UInt32 busy = root ? root->getBusyState() : 0;
-        char line[400];
+        char line[192];
         int at = snprintf(line, sizeof line, "IOKit busy %u:", (unsigned)busy);
         unsigned shown = 0;
         if (busy) {

@@ -50,7 +50,7 @@ extern kmod_info_t g_kernel_kmod_info;
 extern "C" {
 void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 void opd2515_wifi_get_mac(uint8_t out[6]);
-int  kev_post_msg(struct kev_msg *msg);
+int  opd2515_wifi_kev_post(struct kev_msg *msg) __asm__("_kev_post_msg");
 void opd2515_wifi_ifnet27_ctors(void) __asm__("__GLOBAL__sub_I_Opd2515WifiIfnet27.cpp");
 void opd2515_wifi_ifnet27_static_init(void);
 }
@@ -208,7 +208,7 @@ void postDlLinkEvent(const char *ifName, uint32_t unit, bool up) {
     msg.event_code = up ? KEV_DL_LINK_ON : KEV_DL_LINK_OFF;
     msg.dv[0].data_length = sizeof(payload);
     msg.dv[0].data_ptr = &payload;
-    (void)kev_post_msg(&msg);
+    (void)opd2515_wifi_kev_post(&msg);
 }
 
 errno_t wifiIfIoctl(ifnet_t, unsigned long cmd, void *data) {
@@ -580,7 +580,7 @@ void opd2515_ethernet_awdl_post_event(uint32_t code, const void *payload, size_t
         msg.dv[1].data_length = static_cast<uint32_t>(len);
         msg.dv[1].data_ptr = const_cast<void *>(payload);
     }
-    (void)kev_post_msg(&msg);
+    (void)opd2515_wifi_kev_post(&msg);
 }
 
 } // extern "C"

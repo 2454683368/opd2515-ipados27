@@ -39,8 +39,9 @@ extern "C" {
 #include "Opd2515WifiAwdlBridge.h"
 #include "Opd2515Sleep.h"
 
-extern "C" volatile int opd2515_disk_async_kb, opd2515_disk_zero_copy;   // Opd2515DiskWorkers.h
+extern "C" volatile int opd2515_disk_async_kb, opd2515_disk_zero_copy;   // NativeUfs.cpp
 extern "C" volatile uint64_t opd2515_disk_zero_count[2];
+extern "C" void native_ufs_set_zero_copy(int on);
 
 extern "C" {
 void     sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
@@ -1039,6 +1040,7 @@ static int sysctlDiskZero(struct sysctl_oid *, void *, int, struct sysctl_req *r
     if (val < 0 || val > 1) return EINVAL;
     IOLog("opd2515 disk: without a copy %d -> %d (so far %llu requests without, %llu with)\n", opd2515_disk_zero_copy, val, opd2515_disk_zero_count[0], opd2515_disk_zero_count[1]);
     opd2515_disk_zero_copy = val;
+    native_ufs_set_zero_copy(val);
     return 0;
 }
 

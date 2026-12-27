@@ -927,7 +927,10 @@ bool loadFirmware() {
         if (native_ufs_part_find("unixnu_esp", &espLun, &espFirst, &espBlocks)) break;
         IOSleep(100);
     }
-    Firmware fw = {};
+    // Keep the ~584 B Firmware/ZapLayout scratch off the kernel thread stack.
+    // loadFirmware() is serialized by `state`, so a single static buffer is enough.
+    static Firmware fw;
+    fw = {};
     const bool ok =
         !opd2515_fw_read_part_file("unixnu_esp", "EFI/UniXNU/Firmware/gen80900_gmu.bin", &fw.gmu.bytes, &fw.gmu.size) &&
         fw.gmu.bytes && fw.gmu.size >= sizeof(FwBlock) && fw.gmu.size <= (4u << 20) &&

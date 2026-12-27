@@ -21,6 +21,12 @@
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+#if defined(__APPLE__) && defined(TARGET_OS_OSX) && TARGET_OS_OSX
+#include <gethostuuid.h>
+#endif
 
 #define COREFP_MAX_SESSIONS 64u
 #define COREFP_OUT_BUF_SIZE (64u * 1024u)
@@ -477,12 +483,15 @@ static void derive_device_identity(corefp_ipc_server_t *srv) {
     } else if (read_iokit_chosen_identity(seed)) {
         srv->device_id_source = "iokit";
     } else {
+#if defined(__APPLE__) && defined(TARGET_OS_OSX) && TARGET_OS_OSX
         unsigned char host_uuid[16];
         struct timespec wait_ts = {0, 0};
         if (gethostuuid(host_uuid, &wait_ts) == 0) {
             CC_SHA256(host_uuid, (CC_LONG)sizeof(host_uuid), seed);
             srv->device_id_source = "hostuuid";
-        } else {
+        } else
+#endif
+        {
             static const char kFallback[] = "unixnu-sheng-corefp-default";
             CC_SHA256(kFallback, (CC_LONG)(sizeof(kFallback) - 1u), seed);
             srv->device_id_source = "fallback";

@@ -963,6 +963,7 @@ board_specs = [
     (compile_cpp, KITS / 'Opd2515PenChg.cpp', OUT / 'Opd2515PenChg.o', (), True),
     (compile_cpp, KITS / 'Opd2515Smc.cpp', OUT / 'Opd2515Smc.o', (), True),
     (compile_cpp, KITS / 'Opd2515ThermalPower.cpp', OUT / 'Opd2515ThermalPower.o', (), True),
+    (compile_cpp, KITS / 'Opd2515IdleDisplay.cpp', OUT / 'Opd2515IdleDisplay.o', (), True),
     (compile_cpp, KITS / 'Opd2515HwMon.cpp', OUT / 'Opd2515HwMon.o',
      (f'-DOPD2515_BUILD_SHA="{OPD_BUILD_SHA}"',
       f'-DOPD2515_BUILD_RELEASE="{OPD_BUILD_RELEASE}"',
@@ -1089,6 +1090,7 @@ def audit_wave45(storage, display):
         'opd2515_ramoops_printf', 'opd2515_pm_set_usb_host_active', 'opd2515_usb_dwc3_set_host',
         'opd2515_sleep_ready', 'opd2515_cluster_qos_mask', 'opd2515_sched_get_amp_status',
         'opd2515_cpu_idle_mach', 'opd2515_idle_enqueue', 'opd2515_idle_mode', 'opd2515_idle_set_mode',
+        'opd2515_amp_busy',
         'opd2515_psci_idle_get_ext', 'opd2515_psci_idle_get_mode', 'opd2515_psci_idle_get_stats',
         'opd2515_psci_idle_probe', 'opd2515_psci_idle_set_mode', 'opd2515_psci_idle_set_ui_until',
         'opd2515_usb_console_sleep',
@@ -1096,41 +1098,42 @@ def audit_wave45(storage, display):
     local = ('opd2515_', 'agx_', 'fat_', 'qcom_mdt_', 'sheng_audio_', 'qbt_transport_',
              'unixnu_fairplay_', 'native_ufs_', 'native_adreno_',
              'native_legacy_panel_off', 'native_touch_report_', 'native_accel_')
-    definitions, imports, duplicates = set(), set(), set()
-    for path in (storage, display):
-        output = run([llvm / 'llvm-nm', '--extern-only', '--format=posix', path], text=True)
+
+    def macho_symbols(path):
+        # llvm-nm posix format reports Mach-O weak defs as T/D/S on this toolchain.
+        # Darwin -m format keeps the documented weak-fallback rule enforceable.
+        output = run([llvm / 'llvm-nm', '--extern-only', '-m', path], text=True)
+        entries = []
         for line in output.splitlines():
-            fields = line.split()
-            if len(fields) < 2 or not fields[0].startswith('_') or len(fields[1]) != 1:
+            parts = line.split()
+            if len(parts) < 2 or not parts[-1].startswith('_'):
                 continue
-            name, kind = fields[0][1:], fields[1]
+            name = parts[-1][1:]
             if not name.startswith(local):
                 continue
-            if kind in ('U', 'w', 'v'):
+            undefined = 'undefined' in parts or '(undefined)' in line
+            weak = 'weak' in parts
+            entries.append((name, undefined, weak))
+        return entries
+
+    definitions, imports = set(), set()
+    for path in (storage, display):
+        for name, undefined, weak in macho_symbols(path):
+            if undefined:
                 imports.add(name)
-            elif kind in ('W', 'V'):
-                # Weak fallback definitions (Opd2515WeakDefaults.c) satisfy imports without duplicating strong defs.
-                definitions.add(name)
             else:
-                if name in definitions:
-                    # Allow strong definition to override weak definition seen earlier; flag only strong+strong.
-                    duplicates.add(name)
+                # Weak fallback definitions (BootLogDefaults / Opd2515WeakDefaults)
+                # satisfy imports without duplicating strong defs.
                 definitions.add(name)
     # Re-check strong-only duplicates accurately across both archives.
     strong_seen, strong_dups = set(), set()
     for path in (storage, display):
-        output = run([llvm / 'llvm-nm', '--extern-only', '--format=posix', path], text=True)
-        for line in output.splitlines():
-            fields = line.split()
-            if len(fields) < 2 or not fields[0].startswith('_') or len(fields[1]) != 1:
+        for name, undefined, weak in macho_symbols(path):
+            if undefined or weak:
                 continue
-            name, kind = fields[0][1:], fields[1]
-            if not name.startswith(local):
-                continue
-            if kind in ('T', 'D', 'B', 'R', 'S', 'C'):
-                if name in strong_seen:
-                    strong_dups.add(name)
-                strong_seen.add(name)
+            if name in strong_seen:
+                strong_dups.add(name)
+            strong_seen.add(name)
     missing = ((required | imports) - definitions) - kernel_provided
     require(not strong_dups and not missing,
             f'Wave 4+5 archive symbols: missing={sorted(missing)}, duplicates={sorted(strong_dups)}')
@@ -1142,12 +1145,52 @@ storage_archive = ROOT / 'build/sheng-source-storage/libShengSourceStorage.a'
 wave45_symbols = audit_wave45(storage_archive, archive)
 print(f'Wave 4+5 archive symbols: {wave45_symbols}')
 
+
+def tree_source_name(path):
+    path = Path(path)
+    try:
+        return path.relative_to(ROOT).as_posix()
+    except ValueError:
+        resolved = path.resolve()
+        kits_real = KITS.resolve()
+        if resolved == kits_real or kits_real in resolved.parents:
+            return (Path('kits/opd2515') / resolved.relative_to(kits_real)).as_posix()
+        raise SystemExit(f'Archive source is outside the tree: {path}')
+
+
+compiled_sources = [
+    Path(__file__).resolve(),
+    SCRIPT_DIR / 'driver_obj_audit.py',
+    ABI_PATH, HID_ABI_PATH, AES_ABI_PATH, XHCI_ABI_PATH,
+    gop_sources / 'NativeLegacyDisplay.cpp',
+    gop_sources / 'NativeGOPPresenter.cpp',
+    display_src, support,
+    OUT / 'original-bindings.S', OUT / 'original-addresses.S',
+    source, keystore_source,
+    ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
+    hid_src, OUT / 'hid-bindings.S', OUT / 'hid-addresses.S',
+    KITS / 'HidInputProbe.cpp',
+    ROOT / 'drivers/QcomGeniSpi/GeniSpi.c',
+    KITS / 'Opd2515TouchProbe.cpp', KITS / 'Opd2515InputBridge.cpp',
+    aes_src, aes_probe_src, AES_OUT / 'aes-bindings.S', AES_OUT / 'aes-addresses.S',
+    xhci_src, XHCI_OUT / 'xhci-bindings.S', XHCI_OUT / 'xhci-addresses.S',
+    *[QCOM_DIR / name for name in qcom_c_names],
+    *[SMMU4K_DIR / name for name in smmu4k_c_names],
+    *iris_c_srcs,
+    *[src for _, src, _, _, _ in board_specs],
+]
+source_sha256 = {}
+for src in compiled_sources:
+    require(src.is_file(), f'Missing archive source {src}')
+    source_sha256[tree_source_name(src)] = sha(src)
+
 (OUT / 'build-report.json').write_text(json.dumps(dict(
     generated_abi_sha256=sha(OUT / 'OriginalLegacyFramebufferABI.h'),
     xhci_abi_sha256=sha(XHCI_OUT / 'OriginalUsbXhciABI.h'),
     kernelcache_sha256=abi['kernelcache_sha256'],
     compiled_object_sha256=sha(obj),
     archive_sha256=sha(archive),
+    source_sha256=source_sha256,
     storage_archive_sha256=sha(storage_archive),
     archive_object_count=len(archive_objects),
     wave45_symbols=wave45_symbols,

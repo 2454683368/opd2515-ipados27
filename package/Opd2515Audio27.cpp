@@ -35,7 +35,7 @@ void opd2515_audio_push_mic(const int16_t *samples, uint32_t count);
 void opd2515_audio_get_hwmon(uint32_t *outClients, uint32_t *outRunning,
                              uint32_t *outSpk, uint32_t *outMic,
                              uint32_t *outRate, uint32_t *outBad);
-const char *sheng_audio_diag(void);
+const ShengAudioDiag *sheng_audio_diag(void);
 }
 
 namespace {
@@ -280,16 +280,18 @@ void opd2515_audio_get_hwmon(uint32_t *outClients, uint32_t *outRunning,
     if (outBad)     *outBad     = __atomic_load_n(&gBadFrames, __ATOMIC_RELAXED);
 }
 
-const char *sheng_audio_diag(void) {
-    static char diag[160];
-    snprintf(diag, sizeof(diag), "opd2515-audio27 run=%u/%u dp=%u spk=%u mic=%u bad=%u",
-             __atomic_load_n(&gOutRunning, __ATOMIC_RELAXED),
-             __atomic_load_n(&gInRunning, __ATOMIC_RELAXED),
-             __atomic_load_n(&gDpPresent, __ATOMIC_RELAXED),
-             __atomic_load_n(&gSpkFrames, __ATOMIC_RELAXED),
-             __atomic_load_n(&gMicFrames, __ATOMIC_RELAXED),
-             __atomic_load_n(&gBadFrames, __ATOMIC_RELAXED));
-    return diag;
+const ShengAudioDiag *sheng_audio_diag(void) {
+    // BootLog.c derives ShengAudioControl at (diag - SHENG_AUDIO_DIAG_OFFSET) and
+    // ShengAudioTrace at (diag - SHENG_AUDIO_DIAG_OFFSET + SHENG_AUDIO_TRACE_OFFSET).
+    // Always return the in-page offset inside the 4 KiB shared control page (gCtrl).
+    static_assert(SHENG_AUDIO_DIAG_OFFSET + sizeof(ShengAudioDiag) <= SHENG_AUDIO_TRACE_OFFSET,
+                  "ShengAudioDiag overlaps ShengAudioTrace");
+    static_assert(SHENG_AUDIO_TRACE_OFFSET + sizeof(ShengAudioTrace) <= 4096u,
+                  "ShengAudioTrace exceeds 4 KiB control page");
+    ShengAudioControl *ctrl = __atomic_load_n(&gCtrl, __ATOMIC_ACQUIRE);
+    if (!ctrl) return nullptr;
+    return reinterpret_cast<const ShengAudioDiag *>(
+        reinterpret_cast<const uint8_t *>(ctrl) + SHENG_AUDIO_DIAG_OFFSET);
 }
 
 void opd2515_audio_init(void) {
@@ -302,10 +304,10 @@ void opd2515_audio_init(void) {
         sm8845_usbcon_printf("[audio27] shared ring allocation failed\r\n");
         return;
     }
-    gCtrl    = static_cast<ShengAudioControl *>(gCtrlDesc->getBytesNoCopy());
+    ShengAudioControl *ctrl = static_cast<ShengAudioControl *>(gCtrlDesc->getBytesNoCopy());
     gOutRing = static_cast<int16_t *>(gOutDesc->getBytesNoCopy());
     gInRing  = static_cast<int16_t *>(gInDesc->getBytesNoCopy());
-    memset(gCtrl, 0, 4096u);
+    memset(ctrl, 0, 4096u);
     memset(gOutRing, 0, kOutRingBytes);
     memset(gInRing, 0, kInRingBytes);
 
@@ -314,18 +316,19 @@ void opd2515_audio_init(void) {
     const uint64_t hz = tb.numer ? (1000000000ULL * tb.denom / tb.numer) : 19200000ULL;
     gTicksPerFrameQ32 = static_cast<uint64_t>((static_cast<unsigned __int128>(hz) << 32) / kRate);
 
-    gCtrl->magic               = SHENG_AUDIO_MAGIC;
-    gCtrl->version             = SHENG_AUDIO_VERSION;
-    gCtrl->rate                = kRate;
-    gCtrl->out_channels        = SHENG_AUDIO_OUT_CHANNELS;
-    gCtrl->in_channels         = SHENG_AUDIO_IN_CHANNELS;
-    gCtrl->period_frames       = kPeriodFrames;
-    gCtrl->ring_frames         = kRingFrames;
-    gCtrl->lead_frames         = kLeadFrames;
-    gCtrl->ticks_per_frame_q32 = gTicksPerFrameQ32;
+    ctrl->magic               = SHENG_AUDIO_MAGIC;
+    ctrl->version             = SHENG_AUDIO_VERSION;
+    ctrl->rate                = kRate;
+    ctrl->out_channels        = SHENG_AUDIO_OUT_CHANNELS;
+    ctrl->in_channels         = SHENG_AUDIO_IN_CHANNELS;
+    ctrl->period_frames       = kPeriodFrames;
+    ctrl->ring_frames         = kRingFrames;
+    ctrl->lead_frames         = kLeadFrames;
+    ctrl->ticks_per_frame_q32 = gTicksPerFrameQ32;
     const uint64_t now = mach_absolute_time();
-    gCtrl->out_anchor_host = now;
-    gCtrl->in_anchor_host  = now;
+    ctrl->out_anchor_host = now;
+    ctrl->in_anchor_host  = now;
+    __atomic_store_n(&gCtrl, ctrl, __ATOMIC_RELEASE);
     updateStateLocked();
 
     void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);

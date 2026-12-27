@@ -984,7 +984,7 @@ int corefp_elf_load_from_memory(const uint8_t *data,
     }
 
     int rel_err = COREFP_ELF_OK;
-#if defined(__APPLE__) && defined(MAP_JIT)
+#if defined(__APPLE__) && defined(MAP_JIT) && defined(TARGET_OS_OSX) && TARGET_OS_OSX
     if (jit_wx) {
         pthread_jit_write_protect_np(0);
     }
