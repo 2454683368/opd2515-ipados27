@@ -1790,11 +1790,14 @@ inline int32_t selectChassisShellTempDeciC(bool ntcEnabled,
 constexpr uint32_t kAlorLlccCpussScid     = 1u;  // UID 1,  4608 KiB, fixed=0, wrEn=1, stl=1, activate_on_init=1
 constexpr uint32_t kAlorLlccGpuScid       = 9u;  // UID 12, 4608 KiB, fixed=1, wrC=1
 constexpr uint32_t kAlorLlccGpuHtwScid    = 11u; // UID 11,  256 KiB, fixed=1, wrC=0
+constexpr uint32_t kAlorLlccIslandScid    = 12u; // UID 46, 5889 KiB, fixed=1, prio=7 (ADSP Island Audio/Sensors; alor_data[18])
 constexpr uint32_t kAlorLlccCpussMaxCapKb = 4608u;
 constexpr uint32_t kAlorLlccGpuMaxCapKb   = 4608u;
 constexpr uint32_t kAlorLlccHtwMaxCapKb   = 256u;
+constexpr uint32_t kAlorLlccIslandMaxCapKb = 5889u;
 constexpr uint32_t kAlorLlccResWaysNone   = 0u;
 constexpr uint32_t kAlorLlccBonusAllWays  = 0x00ffffffu; // 24 ways (6 MiB total across 4 banks)
+constexpr uint32_t kAlorLlccIslandBonusWays = 0x007fffffu; // 23 ways (alor_data[18] in llcc-qcom.ko)
 
 inline constexpr uint32_t llccV6Attr1(uint8_t priority,
                                       bool fixedSize,
@@ -1808,6 +1811,7 @@ inline constexpr uint32_t llccV6Attr1(uint8_t priority,
 
 constexpr uint32_t kAlorLlccAttr1Cpuss    = llccV6Attr1(1u, false); // 0x00001000 (alor_data[0]: fixed_size=0)
 constexpr uint32_t kAlorLlccAttr1Default  = llccV6Attr1(1u, true);  // 0x00001100 (alor_data[5,6]: fixed_size=1)
+constexpr uint32_t kAlorLlccAttr1Island   = llccV6Attr1(7u, true);  // 0x00007100 (alor_data[18]: prio=7, fixed_size=1)
 
 struct LlccV6SliceSpec {
     uint32_t scid;
@@ -1833,6 +1837,10 @@ constexpr LlccV6SliceSpec kAlorLlccGpuSpec = {
 constexpr LlccV6SliceSpec kAlorLlccHtwSpec = {
     kAlorLlccGpuHtwScid, kAlorLlccHtwMaxCapKb, kAlorLlccResWaysNone, kAlorLlccBonusAllWays,
     kAlorLlccAttr1Default, false, false, false, true, true
+};
+constexpr LlccV6SliceSpec kAlorLlccIslandSpec = {
+    kAlorLlccIslandScid, kAlorLlccIslandMaxCapKb, kAlorLlccResWaysNone, kAlorLlccIslandBonusWays,
+    kAlorLlccAttr1Island, false, false, false, true, true
 };
 
 // Gen8 uses 6-bit SCID fields (scid & 0x3f) across CNTL1 (5 slots) and CNTL0 (EN=BIT(8) + 3 slots).

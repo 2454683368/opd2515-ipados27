@@ -3259,31 +3259,43 @@ bool coreHwClockGating() {
 // Wave 3B (docs/34 T2.2) Alor LLCC v6 Helpers (EL1 32-bit MMIO, ISV=1 safe)
 // Verified byte-for-byte against OPD2515 llcc-qcom.ko & msm_kgsl.ko.
 // ============================================================================
-static inline void llccSetGlobalBit(uint32_t regOff, uint32_t scid, bool setBit) {
+static inline void llccSetGlobalBitOn(vm_offset_t llccOr, uint32_t regOff, uint32_t scid, bool setBit) {
     const uint32_t off = regOff + ((scid >> 5) * 4u);
     const uint32_t mask = 1u << (scid & 31u);
-    const uint32_t cur = rd32(gLlccOr + off);
+    const uint32_t cur = rd32(llccOr + off);
     const uint32_t nxt = setBit ? (cur | mask) : (cur & ~mask);
     if (nxt != cur) {
-        wr32(gLlccOr + off, nxt);
+        wr32(llccOr + off, nxt);
         settle();
     }
 }
 
 __attribute__((noinline))
-static bool llccConfigAndActivate(const opd2515_power::LlccV6SliceSpec &spec) {
-    if (!gLlcc0 || !gLlccOr || !gLlccAnd || spec.scid >= 64u) return false;
-    if (__atomic_exchange_n(&gLlccActBusy, 1u, __ATOMIC_ACQ_REL) != 0u) return false;
+static bool llccConfigSliceOn(vm_offset_t llcc0,
+                              vm_offset_t llccOr,
+                              vm_offset_t llccAnd,
+                              const opd2515_power::LlccV6SliceSpec &spec,
+                              bool activate) {
+    if (!llcc0 || !llccOr || !llccAnd || spec.scid >= 64u) return false;
+    bool got = false;
+    for (unsigned tries = 0u; tries < 50u; ++tries) {
+        if (__atomic_exchange_n(&gLlccActBusy, 1u, __ATOMIC_ACQ_REL) == 0u) {
+            got = true;
+            break;
+        }
+        IODelay(100);
+    }
+    if (!got) return false;
     const uint32_t scid   = spec.scid;
-    const uint32_t hwInfo = rd32(gLlccOr + 0x64000u);
-    const uint32_t banks  = rd32(gLlcc0  + 0x6400cu) >> 28;
+    const uint32_t hwInfo = rd32(llccOr + 0x64000u);
+    const uint32_t banks  = rd32(llcc0  + 0x6400cu) >> 28;
     if ((hwInfo >> 25) < 3u || banks == 0u || banks > 8u) {
         __atomic_store_n(&gLlccActBusy, 0u, __ATOMIC_RELEASE);
         IOLog("OPD2515-GPU: LLCC v6 guard failed (hwInfo=0x%08x banks=%u)\n", hwInfo, banks);
         return false;
     }
     const uint32_t actBase = (scid << 12);
-    const uint32_t stBefore = rd32(gLlccOr + actBase + 0x4u);
+    const uint32_t stBefore = rd32(llccOr + actBase + 0x4u);
     if ((stBefore & 3u) == 1u) {
         __atomic_store_n(&gLlccActBusy, 0u, __ATOMIC_RELEASE);
         return true; // already active
@@ -3292,53 +3304,65 @@ static bool llccConfigAndActivate(const opd2515_power::LlccV6SliceSpec &spec) {
     // 1. Per-slice TRP_ATTR0/2/1/3 config (stride 0x40; exact llcc_v6_reg_offset order!)
     //    +0x00 = res_ways, +0x08 = bonus_ways, +0x10 = TRP_ATTR1, +0x14 = TRP_ATTR3
     const uint32_t cfgBase = 0x41000u + scid * 0x40u;
-    wr32(gLlccOr + cfgBase + 0x00u, spec.resWays);
-    wr32(gLlccOr + cfgBase + 0x08u, spec.bonusWays);
-    wr32(gLlccOr + cfgBase + 0x10u, spec.attr1);
-    wr32(gLlccOr + cfgBase + 0x14u, opd2515_power::llccV6Attr3Cap(spec.maxCapKb, banks));
+    wr32(llccOr + cfgBase + 0x00u, spec.resWays);
+    wr32(llccOr + cfgBase + 0x08u, spec.bonusWays);
+    wr32(llccOr + cfgBase + 0x10u, spec.attr1);
+    wr32(llccOr + cfgBase + 0x14u, opd2515_power::llccV6Attr3Cap(spec.maxCapKb, banks));
     settle();
 
     // 2. Single-bit RMW on global per-SCID flag registers (exact stock alor_data per-SCID flags)
-    llccSetGlobalBit(0x42000u, scid, false);                    // dis_cap_alloc
-    llccSetGlobalBit(0x42008u, scid, spec.staleEn);             // stale_en (1 for CPUSS, 0 for GPU/HTW)
-    llccSetGlobalBit(0x42010u, scid, false);                    // stale_cap_en
-    llccSetGlobalBit(0x42018u, scid, spec.mruUncapEn);          // mru_uncap_en
-    llccSetGlobalBit(0x42020u, scid, false);                    // mru_rollover
-    llccSetGlobalBit(0x42028u, scid, false);                    // alloc_oneway_en
-    llccSetGlobalBit(0x42030u, scid, false);                    // ovcap_en
-    llccSetGlobalBit(0x42038u, scid, false);                    // ovcap_prio
-    llccSetGlobalBit(0x42040u, scid, spec.victPrio);            // vict_prio
-    llccSetGlobalBit(0x42080u, scid, spec.writeScidEn);         // write_scid_en (1 for CPUSS, 0 for GPU/HTW)
-    llccSetGlobalBit(0x42088u, scid, spec.writeScidCacheableEn);// write_scid_cacheable_en (1 for GPU)
+    llccSetGlobalBitOn(llccOr, 0x42000u, scid, false);                    // dis_cap_alloc
+    llccSetGlobalBitOn(llccOr, 0x42008u, scid, spec.staleEn);             // stale_en (1 for CPUSS, 0 for GPU/HTW/Island)
+    llccSetGlobalBitOn(llccOr, 0x42010u, scid, false);                    // stale_cap_en
+    llccSetGlobalBitOn(llccOr, 0x42018u, scid, spec.mruUncapEn);          // mru_uncap_en
+    llccSetGlobalBitOn(llccOr, 0x42020u, scid, false);                    // mru_rollover
+    llccSetGlobalBitOn(llccOr, 0x42028u, scid, false);                    // alloc_oneway_en
+    llccSetGlobalBitOn(llccOr, 0x42030u, scid, false);                    // ovcap_en
+    llccSetGlobalBitOn(llccOr, 0x42038u, scid, false);                    // ovcap_prio
+    llccSetGlobalBitOn(llccOr, 0x42040u, scid, spec.victPrio);            // vict_prio
+    llccSetGlobalBitOn(llccOr, 0x42080u, scid, spec.writeScidEn);         // write_scid_en (1 for CPUSS)
+    llccSetGlobalBitOn(llccOr, 0x42088u, scid, spec.writeScidCacheableEn);// write_scid_cacheable_en (1 for GPU)
+
+    if (!activate) {
+        __atomic_store_n(&gLlccActBusy, 0u, __ATOMIC_RELEASE);
+        IOLog("OPD2515-GPU: LLCC configure SCID=%u (%u KiB, attr1=0x%x, bonus=0x%x)\n",
+              scid, spec.maxCapKb, spec.attr1, spec.bonusWays);
+        return true;
+    }
 
     // 3. Exact llcc_update_act_ctrl activate sequence (opcode=0x2, trigger=0x1)
-    wr32(gLlccOr + actBase + 0x0u, 0x3u);
+    wr32(llccOr + actBase + 0x0u, 0x3u);
     settle();
-    wr32(gLlccOr + actBase + 0x0u, 0x2u);
+    wr32(llccOr + actBase + 0x0u, 0x2u);
     settle();
 
     bool done = false;
     for (unsigned i = 0u; i < 1000u; ++i) {
-        if ((rd32(gLlccAnd + actBase + 0x4u) & 0x10u) != 0u) { done = true; break; }
+        if ((rd32(llccAnd + actBase + 0x4u) & 0x10u) != 0u) { done = true; break; }
         IODelay(1);
     }
     bool active = false;
     if (done) {
         for (unsigned i = 0u; i < 1000u; ++i) {
-            if ((rd32(gLlccOr + actBase + 0x4u) & 0x2u) == 0u) { active = true; break; }
+            if ((rd32(llccOr + actBase + 0x4u) & 0x2u) == 0u) { active = true; break; }
             IODelay(1);
         }
     }
-    wr32(gLlccOr + actBase + 0x8u, 0x1u); // TRP_ACT_CLEAR
+    wr32(llccOr + actBase + 0x8u, 0x1u); // TRP_ACT_CLEAR
     settle();
-    const uint32_t stOr  = rd32(gLlccOr  + actBase + 0x4u);
-    const uint32_t stAnd = rd32(gLlccAnd + actBase + 0x4u);
+    const uint32_t stOr  = rd32(llccOr  + actBase + 0x4u);
+    const uint32_t stAnd = rd32(llccAnd + actBase + 0x4u);
     __atomic_store_n(&gLlccActBusy, 0u, __ATOMIC_RELEASE);
     IOLog("OPD2515-GPU: LLCC activate SCID=%u (%u KiB, attr1=0x%x, wrEn=%u wrC=%u stl=%u) -> done=%u active=%u st=0x%x/0x%x\n",
           scid, spec.maxCapKb, spec.attr1, spec.writeScidEn ? 1u : 0u,
           spec.writeScidCacheableEn ? 1u : 0u, spec.staleEn ? 1u : 0u,
           done ? 1u : 0u, active ? 1u : 0u, stOr, stAnd);
     return done && active;
+}
+
+__attribute__((noinline))
+static bool llccConfigAndActivate(const opd2515_power::LlccV6SliceSpec &spec) {
+    return llccConfigSliceOn(gLlcc0, gLlccOr, gLlccAnd, spec, true);
 }
 
 __attribute__((noinline))
@@ -4501,6 +4525,9 @@ void runGpuProbe(void *arg, wait_result_t) {
             __atomic_store_n(&gCpuLlccOn, 1u, __ATOMIC_RELEASE);
         }
     }
+    if (gLlcc0 && gLlccOr && gLlccAnd) {
+        (void)llccConfigSliceOn(gLlcc0, gLlccOr, gLlccAnd, opd2515_power::kAlorLlccIslandSpec, false);
+    }
 
     if (!gScmLock || !gGcc || !gGpu || !gSmmu || !gCmdDbVa) {
         IOLog("OPD2515-GPU: MMIO map failed (gcc=%p gpu=%p smmu=%p cmddb=%p)\n",
@@ -4756,6 +4783,21 @@ void spaceFreeResources(GpuSpace &s) {
 }  // namespace
 
 extern "C" {
+
+// Configure ADSP Audio/Sensors Island SCID 12 (config-only, activate_on_init=0) before ADSP PAS reset.
+bool opd2515_llcc_ensure_island(void) {
+    const vm_offset_t l0   = ml_io_map_unmappable(kLlcc0Phys,        kLlccMapSize, VM_WIMG_IO);
+    const vm_offset_t lor  = ml_io_map_unmappable(kLlccBcastOrPhys,  kLlccMapSize, VM_WIMG_IO);
+    const vm_offset_t land = ml_io_map_unmappable(kLlccBcastAndPhys, kLlccMapSize, VM_WIMG_IO);
+    bool ok = false;
+    if (l0 && lor && land) {
+        ok = llccConfigSliceOn(l0, lor, land, opd2515_power::kAlorLlccIslandSpec, false);
+    }
+    if (land) ml_io_unmap(land, kLlccMapSize);
+    if (lor)  ml_io_unmap(lor,  kLlccMapSize);
+    if (l0)   ml_io_unmap(l0,   kLlccMapSize);
+    return ok;
+}
 
 // The last step before a system sleep (boot core alone, interrupts off). The last frame before the screen goes off raises the GPU's vote
 // for memory bandwidth; the tick that takes it back after 80 ms never comes, and the vote alone kept the memory running all night.
@@ -5525,6 +5567,7 @@ static int opd2515GpuUsbconCmd(const char *line) {
             llccDumpScidRo("CPUSS",  opd2515_power::kAlorLlccCpussScid);
             llccDumpScidRo("GPU",    opd2515_power::kAlorLlccGpuScid);
             llccDumpScidRo("GPUHTW", opd2515_power::kAlorLlccGpuHtwScid);
+            llccDumpScidRo("ISLAND", opd2515_power::kAlorLlccIslandScid);
         }
         return 1;
     }

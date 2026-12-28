@@ -249,8 +249,13 @@ artwork-display-gamut = "sRGB"
 
 [adt.product.u32]
 thin-bezel = 1
-display-corner-radius = 120
 builtin-battery = 1
+
+[adt.product.bytes]
+# 8-byte LE rational { uint32 numerator, uint32 denominator } in points (@2x, 840x1260 pt).
+# libMobileGestalt expects 8 bytes here (matching DeviceTree.j817ap 30/1 pt), whereas u32
+# was ignored. BOE XN254 physical EDGE curve fits ~120 px / 2 = 60.0 pt (0x3c / 1).
+display-corner-radius = "3c00000001000000"
 
 [adt.buttons.string]
 compatible = "buttons"

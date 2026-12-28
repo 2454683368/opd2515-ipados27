@@ -71,6 +71,7 @@ void opd2515_boot_guard_init(void);
 void opd2515_audio_set_sink(void (*fn)(const int16_t *frames, uint32_t count));
 void opd2515_audio_set_dp_sink(void (*fn)(const int16_t *frames, uint32_t count));
 int  opd2515_audio_dp_is_running(void);
+bool opd2515_llcc_ensure_island(void);
 IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
                            uint32_t *readback, uint64_t *router);
 }
@@ -1546,7 +1547,10 @@ void runAdspBringup() {
     }
     sm8845_usbcon_printf("[rproc] adsp_dtb PAS 36 authenticated & reset OK\r\n");
 
-    // 6. Authenticate & load adsp (PAS 1)
+    // 6. Configure LLCC Island SCID 12 before ADSP releases reset, then authenticate & load adsp (PAS 1)
+    if (!opd2515_llcc_ensure_island()) {
+        sm8845_usbcon_printf("[rproc] warning: LLCC Island SCID 12 pre-config failed\r\n");
+    }
     if ((rc = authFwHeader(gMainImg, kPasAdsp, kAdspBase)) ||
         (rc = loadFwSegments(gMainImg, kAdspBase, kAdspSize))) {
         sm8845_usbcon_printf("[rproc] adsp auth/load failed rc=%d\r\n", rc);
@@ -4829,13 +4833,16 @@ void serviceStartupDelay(uint32_t ms) {
 // ---- The sound chain rests while the system sleeps (Opd2515RprocProto.h, SoundRest) ----
 // The audio DSP can only sleep without a running graph, and it hung for good when the bus votes went away while it still worked.
 opd2515_rproc::SoundRest gSoundRest;
-volatile uint32_t gSoundSleep = 0, gSoundReady = 0;   // the system sleeps; the chain was up once
+volatile uint32_t gSoundSleep = 0, gSoundReady = 0, gMicClocksOffNeeded = 0;   // the system sleeps; the chain was up once; deferred mic clock release
 uint64_t gSoundRetryMs = 0, gMicRetryMs = 0;
 
 void soundRestTick() {   // worker thread only, like every other change of the graphs
     using opd2515_rproc::SoundStep;
     if (!gSoundReady || !gEdges[OPD_EDGE_ADSP].glinkStarted || !gGprUp) return;
     const bool sleeping = __atomic_load_n(&gSoundSleep, __ATOMIC_ACQUIRE) != 0u;
+    if (sleeping && __atomic_exchange_n(&gMicClocksOffNeeded, 0u, __ATOMIC_ACQ_REL) != 0u) {
+        opd2515_mic_clocks_off();
+    }
     const bool running = __atomic_load_n(&gAud.running, __ATOMIC_ACQUIRE) != 0u;
     switch (gSoundRest.step(sleeping, static_cast<uint32_t>(opd2515_mic_state()), running)) {
     case SoundStep::StopMic:
@@ -5711,6 +5718,13 @@ extern "C" int opd2515_audio_sleep(int sleeping) {
         IOSleep(10);
     }
     return -60;
+}
+
+extern "C" void opd2515_audio_sleep_async(int sleeping) {
+    __atomic_store_n(&gSoundSleep, sleeping ? 1u : 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gMicClocksOffNeeded, sleeping ? 1u : 0u, __ATOMIC_RELEASE);
+    if (!gSoundReady) return;
+    wakeWorker(kEvCmd);
 }
 
 // A secure call with up to two plain numbers. Thread context.
