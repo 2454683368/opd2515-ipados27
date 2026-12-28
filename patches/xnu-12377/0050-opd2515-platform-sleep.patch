@@ -1,0 +1,80 @@
+# OPD2515 platform sleep: ml_arm_sleep hook dispatch, boot-core wake SIGP timeout, and IOPMrootDomain opd2515_sleep_ready.
+# Rebased onto soc/sm8845/patches/xnu-12377/sm8845-platform-sleep-hook.patch (drops duplicate arm64_platform_sleep_hook definition).
+# Derived from UniXNU-sheng sheng-platform-sleep.patch (BSD-2-Clause-Patent).
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+index 4b42199..088c310 100644
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -565,6 +565,8 @@ static uint32_t         gDarkWakeFlags = kDarkWakeFlagPromotionEarly;
+ 
+ static uint32_t         gNoIdleFlag = 0;
+ static uint32_t         gSleepDisabledFlag = 0;
++/* OPD2515: 1 as soon as the board can sleep and wake (Opd2515Sleep.cpp, boot-arg platform-sleep=1). Sleep is refused until then. */
++extern "C" { unsigned int opd2515_sleep_ready = 0; }
+ static uint32_t         gSwdPanic = 1;
+ static uint32_t         gSwdSleepTimeout = 0;
+ static uint32_t         gSwdWakeTimeout = 0;
+@@ -7809,7 +7811,7 @@ IOPMrootDomain::checkSystemSleepAllowed( IOOptionBits options,
+ 	// Conditions that prevent idle and demand system sleep.
+ 
+ 	do {
+-		if (gSleepDisabledFlag) {
++		if (gSleepDisabledFlag && opd2515_sleep_ready == 0) {
+ 			err = kPMConfigPreventSystemSleep;
+ 			break;
+ 		}
+diff --git a/osfmk/arm/cpu_common.c b/osfmk/arm/cpu_common.c
+index d8eaa36..a829bc5 100644
+--- a/osfmk/arm/cpu_common.c
++++ b/osfmk/arm/cpu_common.c
+@@ -931,6 +931,25 @@ ml_wait_for_cpu_signal_to_enable(void)
+ 	assert(ml_get_interrupts_enabled());
+ 	cpu_data_t *cpu_data_ptr = getCpuDatap();
+ 
++#if defined(__arm64__)
++	/*
++	 * OPD2515 platform sleep: the boot core resumes with no other core running, so nothing would make up for a lost self-IPI.
++	 * After 100 ms the flag is cleared here instead.
++	 */
++	extern void (*arm64_platform_sleep_hook)(boolean_t boot_cpu);
++	if (arm64_platform_sleep_hook != NULL) {
++		uint64_t deadline;
++		nanoseconds_to_absolutetime(100 * NSEC_PER_MSEC, &deadline);
++		deadline += mach_absolute_time();
++		while (os_atomic_load(&cpu_data_ptr->cpu_signal, acquire) == SIGPdisabled) {
++			if (mach_absolute_time() > deadline) {
++				os_atomic_andnot(&cpu_data_ptr->cpu_signal, SIGPdisabled, acq_rel);
++				break;
++			}
++		}
++		return;
++	}
++#endif /* defined(__arm64__) */
+ 	hw_wait_while_equals32(__DEVOLATILE(uint32_t*, &cpu_data_ptr->cpu_signal), SIGPdisabled);
+ }
+ 
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+index 0f8e5df..a5c0100 100644
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -1134,6 +1134,10 @@ ml_arm_sleep(void)
+ #if CONFIG_CPU_COUNTERS
+ 		mt_sleep();
+ #endif /* CONFIG_CPU_COUNTERS */
++		if (arm64_platform_sleep_hook != NULL) {
++			arm64_platform_sleep_hook(TRUE);
++			arm_init_cpu(cpu_data_ptr, 0);
++		}
+ 		/* ARM64-specific preparation */
+ #if APPLEVIRTUALPLATFORM
+ 		extern bool test_sleep_in_vm;
+@@ -1176,6 +1180,9 @@ ml_arm_sleep(void)
+ 			*(volatile uint32_t *)(cpu_data_ptr->coresight_base[CORESIGHT_ED] + ARM_DEBUG_OFFSET_DBGPRCR) = 0;
+ 		}
+ 
++		if (arm64_platform_sleep_hook != NULL) {
++			arm64_platform_sleep_hook(FALSE);
++		}
+ 		/* ARM64-specific preparation */
+ #if APPLEVIRTUALPLATFORM
+ 		arm64_prepare_for_sleep(true, cpu_data_ptr->cpu_number, ml_vtophys(reset_vector_vaddr));

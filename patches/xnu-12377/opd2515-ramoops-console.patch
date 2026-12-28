@@ -1,11 +1,12 @@
 --- a/osfmk/console/video_console.c
 +++ b/osfmk/console/video_console.c
-@@ -1227,11 +1227,79 @@
+@@ -1227,11 +1227,84 @@
  	gc_ops.update_color(color, fore);
  }
  
 +#if defined(__arm64__)
 +extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
++extern boolean_t PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
 +
 +#define OPD2515_RAMOOPS_PA   ((vm_offset_t)0xAFFDC0000UL)
 +#define OPD2515_RAMOOPS_SIZE ((vm_size_t)0x40000UL)
@@ -26,6 +27,10 @@
 +static void
 +opd2515_ramoops_init(void)
 +{
++	uint32_t enable_ramoops = 0;
++	if (!PE_parse_boot_argn("ramoops", &enable_ramoops, sizeof(enable_ramoops)) || enable_ramoops == 0) {
++		return;
++	}
 +	if (opd2515_ramoops_buf != NULL) {
 +		return;
 +	}

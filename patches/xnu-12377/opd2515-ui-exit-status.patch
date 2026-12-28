@@ -1,0 +1,112 @@
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -2353,2 +2353,42 @@
+ 	exitval = p->p_xstat;
++	/* Only fixed UI/network/auth service labels, wait status, and exit reason codes. No user paths or payloads. */
++	if (exitval != 0) {
++		extern void sm8845_usbcon_printf(const char *, ...) __printflike(1, 2);
++		const char *label = NULL;
++		if (strcmp(p->p_comm, "DocumentsApp") == 0 || strcmp(p->p_comm, "Files") == 0) {
++			label = "Files";
++		} else if (strcmp(p->p_comm, "fileproviderd") == 0) {
++			label = "fileproviderd";
++		} else if (strcmp(p->p_comm, "iconservicesagen") == 0 || strcmp(p->p_comm, "iconservicesagent") == 0) {
++			label = "iconservicesagent";
++		} else if (strcmp(p->p_comm, "iconservicesd") == 0) {
++			label = "iconservicesd";
++		} else if (strcmp(p->p_comm, "wifid") == 0) {
++			label = "wifid";
++		} else if (strcmp(p->p_comm, "akd") == 0) {
++			label = "akd";
++		} else if (strcmp(p->p_comm, "appleaccountd") == 0) {
++			label = "appleaccountd";
++		} else if (strcmp(p->p_comm, "accountsd") == 0) {
++			label = "accountsd";
++		} else if (strcmp(p->p_comm, "cdpd") == 0) {
++			label = "cdpd";
++		} else if (strcmp(p->p_comm, "apsd") == 0) {
++			label = "apsd";
++		} else if (strcmp(p->p_comm, "unixnu-anisetted") == 0) {
++			label = "unixnu-anisetted";
++		} else if (strcmp(p->p_comm, "unixnu-corefp-he") == 0 || strcmp(p->p_comm, "unixnu-corefp-helper") == 0) {
++			label = "unixnu-corefp-helper";
++		}
++		if (label) {
++			if (p->p_exit_reason) {
++				sm8845_usbcon_printf("[ui-exit] %s status=0x%x reason=0x%x:0x%llx\r\n",
++				    label, (unsigned)exitval,
++				    (unsigned)p->p_exit_reason->osr_namespace,
++				    (unsigned long long)p->p_exit_reason->osr_code);
++			} else {
++				sm8845_usbcon_printf("[ui-exit] %s status=0x%x\r\n", label, (unsigned)exitval);
++			}
++		}
++	}
+ 	KERNEL_DEBUG_CONSTANT_IST(KDEBUG_COMMON,
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -94,6 +94,9 @@
+ #include <string.h>
+ 
+ #include <pexpert/pexpert.h>
++#if __arm64__
++#include <arm/thread.h>
++#endif
+ 
+ #include <os/log.h>
+ #include <os/system_event_log.h>
+@@ -101,6 +104,11 @@
+ #include <libkern/coreanalytics/coreanalytics.h>
+ 
+ #include <sys/code_signing.h> /* for developer mode state */
++#include <vm/vm_protos.h>
++#ifdef MACH_BSD
++extern int proc_pid(struct proc *);
++extern void sm8845_usbcon_printf(const char *, ...) __printflike(1, 2);
++#endif
+ 
+ bool panic_on_exception_triage = false;
+ 
+@@ -957,5 +965,42 @@
+ 		/* Note this may consume control flow if it decides the exception is unrecoverable. */
+ 		maybe_unrecoverable_exception_triage(exception, code);
+ 	}
++#ifdef MACH_BSD
++	{
++		void *ui_bp = get_bsdtask_info(task);
++		if (ui_bp != NULL) {
++			static uint32_t ui_exc_logs = 0;
++			const char *ui_name = proc_best_name(ui_bp);
++			if (ui_exc_logs < 32 &&
++			    (strcmp(ui_name, "Files") == 0 ||
++			     strcmp(ui_name, "DocumentsApp") == 0 ||
++			     strcmp(ui_name, "fileproviderd") == 0 ||
++			     strcmp(ui_name, "iconservicesagen") == 0 ||
++			     strcmp(ui_name, "iconservicesagent") == 0 ||
++			     strcmp(ui_name, "wifid") == 0 ||
++			     strcmp(ui_name, "akd") == 0 ||
++			     strcmp(ui_name, "appleaccountd") == 0 ||
++			     strcmp(ui_name, "accountsd") == 0 ||
++			     strcmp(ui_name, "cdpd") == 0 ||
++			     strcmp(ui_name, "apsd") == 0 ||
++			     strcmp(ui_name, "unixnu-anisetted") == 0 ||
++			     strcmp(ui_name, "unixnu-corefp-he") == 0 ||
++			     strcmp(ui_name, "unixnu-corefp-helper") == 0)) {
++#if __arm64__
++				arm_saved_state_t *ui_ss = find_user_regs(thread);
++				if (ui_ss != NULL) {
++					os_atomic_inc(&ui_exc_logs, relaxed);
++					sm8845_usbcon_printf("[ui-exc] %s[%d] exc=%d code=0x%llx pc=0x%llx lr=0x%llx far=0x%llx\r\n",
++					    ui_name, proc_pid(ui_bp), exception,
++					    (unsigned long long)(codeCnt > 0 ? code[0] : 0),
++					    (unsigned long long)get_saved_state_pc(ui_ss),
++					    (unsigned long long)get_saved_state_lr(ui_ss),
++					    (unsigned long long)get_saved_state_far(ui_ss));
++				}
++#endif /* __arm64__ */
++			}
++		}
++	}
++#endif /* MACH_BSD */
+ 	return exception_triage_thread(exception, code, codeCnt, thread);
+ }

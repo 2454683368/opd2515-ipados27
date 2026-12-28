@@ -34,6 +34,7 @@ include = [
   "GopFramebuffer",
   "AppleKeyStoreState",
   "QcomGeniSpi",
+  "QcaBluetooth",
   "AdrenoMetal",
   "AirNir",
 ]
@@ -81,8 +82,53 @@ archives = [
 Adreno740 = "build-opd2515-legacy-display-27.py"
 
 [kernel.prelink]
-# Disable sheng-calibrated regression gate while GPU/display/UFS archives are excluded during bring-up.
+# Disable sheng-calibrated regression gate while OPD2515 Wave 4+5 brings up its own board archive.
 regression_policy = ""
+# iPadOS 27 profile roots plus native USB host (AppleUSBXHCI/Hub/HID/MassStorage) stack.
+# Exclude AppleOnboardSerial and AppleSMC so OPD2515's own WCN7750 Bluetooth & Opd2515Smc bind cleanly.
+roots = [
+  "com.apple.AppleFSCompression.AppleFSCompressionTypeZlib",
+  "com.apple.driver.AppleARMPlatform",
+  "com.apple.driver.AppleARMWatchdogTimer",
+  "com.apple.driver.AppleAudioClockLibs",
+  "com.apple.driver.AppleEffaceableStorage",
+  "com.apple.driver.AppleIISController",
+  "com.apple.driver.AppleM2ScalerCSCDriver",
+  "com.apple.driver.AppleMobileFileIntegrity",
+  "com.apple.driver.ApplePMGR",
+  "com.apple.driver.IODARTFamily",
+  "com.apple.filesystems.apfs",
+  "com.apple.iokit.CoreAnalyticsFamily",
+  "com.apple.iokit.IOAVFamily",
+  "com.apple.iokit.IOAudio2Family",
+  "com.apple.iokit.IOCECFamily",
+  "com.apple.iokit.IOCryptoAcceleratorFamily",
+  "com.apple.iokit.IOGPUFamily",
+  "com.apple.iokit.IOHDCPFamily",
+  "com.apple.iokit.IOMobileGraphicsFamily",
+  "com.apple.iokit.IOReportFamily",
+  "com.apple.iokit.IOSlowAdaptiveClockingFamily",
+  "com.apple.iokit.IOStorageFamily",
+  "com.apple.iokit.IOSurface",
+  "com.apple.kec.Libm",
+  "com.apple.kec.corecrypto",
+  "com.apple.kext.AppleMatch",
+  "com.apple.kext.CoreTrust",
+  "com.apple.security.AppleImage4",
+  "com.apple.security.sandbox",
+  "com.apple.iokit.IOHIDFamily",
+  "com.apple.iokit.IOHIDEventDriver",
+  "com.apple.iokit.IOUSBHostFamily",
+  "com.apple.driver.usb.AppleUSBXHCI",
+  "com.apple.driver.usb.AppleUSBHub",
+  "com.apple.driver.usb.AppleUSBHostCompositeDevice",
+  "com.apple.driver.usb.IOUSBHostHIDDevice",
+  "com.apple.iokit.IOUSBMassStorageDriver",
+  "com.apple.iokit.IOSCSIArchitectureModelFamily",
+  "com.apple.iokit.IOSCSIBlockCommandsDevice",
+  "!com.apple.driver.AppleOnboardSerial",
+  "!com.apple.driver.AppleSMC",
+]
 
 [bootimg.image]
 header_version = 0
@@ -113,21 +159,22 @@ timeout = 5
 kernel_args = [
   "cpus=8", "smp=1", "armcpu-self-ipi=1", "armcpu-edge=1",
   "use_contiguous_hint=0", "kt_fixed_zones=120", "-no_slto_panic",
-  "sched_preemption_disable_debug_mode=0", "interrupt-masked-debug-mode=0",
-  "disable-watchdogd=1", "lite=1",
+  "disable-watchdogd=1", "lite=3",
   "reclaim-bs=1", "outside-splash-tail=0",
   "native-source-storage=1", "native-ufs-root=1", "data-persist=2", "log=1",
-  "owner-staged-apps=1", "owner-dataprotect=1", "appsync=1", "no-lc=1", "ci-mps=0",
+  "appsync=1", "no-lc=1", "ci-mps=0",
   "offline-mobile-graphics-load=1", "offline-mobile-graphics-client=1",
   "offline-legacy-register=1", "offline-legacy-gop=1", "offline-legacy-unit-scale=2",
   "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1",
   "offline-legacy-cpu-present=1", "offline-legacy-phase=4",
-  "dpu-scanout=2", "opd-dispidle=1", "vsync=120", "vsync-fixed=1", "ca-triple-buffer=1",
+  "dpu-scanout=2", "dpu-hw-vblank=1", "opd-dispidle=1", "vsync=120", "vsync-fixed=1", "ca-triple-buffer=1",
   "fb-gpu=1", "fb-bgra=1", "tu-cb=0", "gpu-addon=1", "gpuprobe=199", "backlight=1",
   "offline-key-events=1", "aks=1", "aks-sls=3",
-  "usbcon=1", "opd-dog=1",
+  "usbcon=1", "opd-stage7=2", "opd-fastchg=61",
+  "rproc=3", "bt=1", "vt-paravirt=1",
+  "ios-auth-compat=1", "ios-store-compat=1", "music-bridge=1",
   "offline-hid-input=1", "offline-hid-home=1",
-  "touchprobe=2", "touchspi=20", "touch-hid=1", "buttons=1",
+  "touchprobe=2", "touchspi=20", "touch-hid=1", "buttons=1", "opd-dynvol=1",
 ]
 
 [payload.runtime]
@@ -139,9 +186,13 @@ skip_setup = true
 trust_components = ["StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache"]
 wallpapers = ["ipados27", "ipados27-floating"]
 appsync = true
+audio_tool = "scripts/build-sheng-audio-hal.py"
+audio_target = "arm64e-apple-ios27.0"
+bluetooth_tool = "scripts/build-bluetooth-userspace.py"
+bluetooth_target = "ios27"
 
 [payload.runtime.launchd_job_environment."com.apple.iconservices.iconservicesagent"]
-FORCE_SOFTWARE_RENDERER = "0"
+FORCE_SOFTWARE_RENDERER = "1"
 CI_ENABLE_METAL_GPU = "0"
 
 [payload.adt]
@@ -198,6 +249,8 @@ artwork-display-gamut = "sRGB"
 
 [adt.product.u32]
 thin-bezel = 1
+display-corner-radius = 120
+builtin-battery = 1
 
 [adt.buttons.string]
 compatible = "buttons"

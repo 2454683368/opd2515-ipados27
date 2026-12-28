@@ -52,6 +52,9 @@ void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
 void sm8845_usbcon_register_reset_hook(void (*fn)(void));
 void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 
+unsigned native_legacy_prepare_report(char *, unsigned);
+int opd2515_backlight27_is_active(void);
+uint32_t opd2515_backlight27_requests(void);
 volatile uint32_t native_ufs_dpu_state = 0;
 bool     opd2515_dpu_direct_start(void);
 uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count);
@@ -67,6 +70,8 @@ bool     opd2515_dpu_vblank_teardown(void);
 uint64_t opd2515_dpu_vblank_last_abs(void);
 void     opd2515_dpu_probe_init(void);
 void     opd2515_dpu_set_backlight(int pct);
+void     opd2515_dpu_set_backlight_raw_dbv(uint32_t level);
+void     opd2515_dpu_set_restore_backlight_pct(int pct);
 void     dpoPrintStatus(void);
 int      opd2515_dpu_power_save(void);
 int      opd2515_dpu_power_back(void);
@@ -1077,14 +1082,42 @@ void runDsiBacklight(uint32_t level, bool allowHbm = false) {
         0xc0390003u,
         0x51u | (hi << 8) | (lo << 16),
     };
-    sm8845_usbcon_printf("\r\n[dpu] %s: sending BOE XN254 DCS 0x51 level=%u (0x%02x %02x)\r\n",
-                         allowHbm ? "hbm" : "bl", level, hi, lo);
+    static uint32_t sBlLogCnt = 0u;
+    if (allowHbm || level == 0u || sBlLogCnt < 10u) {
+        if (!allowHbm && level != 0u) ++sBlLogCnt;
+        sm8845_usbcon_printf("\r\n[dpu] %s: sending BOE XN254 DCS 0x51 level=%u (0x%02x %02x)\r\n",
+                             allowHbm ? "hbm" : "bl", level, hi, lo);
+    }
     const bool sent = dsi0SendDma(dsi, pkt, pktWords, 2u, 8u, allowHbm ? "DCS_HBM(0x51)" : "DCS_BL(0x51)");
     pktMap->release();
     dsiMap->release();
     if (gDsiLock) IOLockUnlock(gDsiLock);
     if (sent && level && !allowHbm && level == __atomic_load_n(&gBlTarget, __ATOMIC_ACQUIRE))
         opd2515_backlight_publish(__atomic_load_n(&gBlCurPct, __ATOMIC_ACQUIRE));
+}
+
+extern "C" void opd2515_dpu_set_backlight_raw_dbv(uint32_t level) {
+    if (level > opd2515_disp::kDsiBlNormalMax) level = opd2515_disp::kDsiBlNormalMax;
+    if (gDsiLock) IOLockLock(gDsiLock);
+    if (gPanelAsleep) {
+        if (gDsiLock) IOLockUnlock(gDsiLock);
+        return;
+    }
+    volatile uint8_t *dsi = nullptr, *pkt = nullptr;
+    IOMemoryMap *dsiMap = mapMmio(kDsi0Phys, kDsi0Size, &dsi);
+    IOMemoryMap *pktMap = mapMmio(kDsiPktPhys, 0x1000u, &pkt);
+    if (dsiMap && pktMap) {
+        const uint32_t hi = (level >> 8) & 0xffu;
+        const uint32_t lo = level & 0xffu;
+        uint32_t pktWords[2] = {
+            0xc0390003u,
+            0x51u | (hi << 8) | (lo << 16),
+        };
+        (void)dsi0SendDma(dsi, pkt, pktWords, 2u, 8u, nullptr);
+    }
+    if (pktMap) pktMap->release();
+    if (dsiMap) dsiMap->release();
+    if (gDsiLock) IOLockUnlock(gDsiLock);
 }
 
 void recordDcs(bool sent, uint32_t bit, const char *stage) {
@@ -1158,24 +1191,34 @@ bool runDsiPanelSleep(bool sleepIn, uint64_t epoch) {
         IOSleep(120);
         recordDcs(dsi0SendDma(dsi, pkt, dOn,  1u, 4u, "DCS_DISPON(0x29)"), 2u, "displayOn");
         IOSleep(20);
-        int32_t pct = __atomic_load_n(&gBlCurPct, __ATOMIC_RELAXED);
+        int32_t pct = __atomic_load_n(&gBlCurPct, __ATOMIC_ACQUIRE);
         if (pct < 5) pct = 55;
-        uint32_t lvl = static_cast<uint32_t>((pct * 0x0dbb) / 100);
-        if (lvl < 1u) lvl = 1u;
-        uint32_t bl[2] = { 0xc0390003u, 0x51u | (((lvl >> 8) & 0xffu) << 8) | ((lvl & 0xffu) << 16) };
-        __atomic_store_n(&gBlTarget, lvl, __ATOMIC_RELEASE);
-        bool restored = dsi0SendDma(dsi, pkt, bl, 2u, 8u, "DCS_BL(restore)");
+        uint32_t targetLvl = opd2515_bl::dbv(pct);
+        if (targetLvl < 1u) targetLvl = 1u;
+        if (targetLvl > opd2515_disp::kDsiBlNormalMax) targetLvl = opd2515_disp::kDsiBlNormalMax;
+        // Smooth 12-step quadratic OLED fade-in (~132 ms) back to the exact steady user brightness.
+        bool restored = false;
+        for (uint32_t i = 1u; i <= 12u; ++i) {
+            uint32_t stepLvl = (i == 12u)
+                ? targetLvl
+                : (1u + ((targetLvl > 1u ? targetLvl - 1u : 0u) * i * i) / 144u);
+            uint32_t stepPkt[2] = { 0xc0390003u, 0x51u | (((stepLvl >> 8) & 0xffu) << 8) | ((stepLvl & 0xffu) << 16) };
+            restored = dsi0SendDma(dsi, pkt, stepPkt, 2u, 8u, i == 12u ? "DCS_BL(restore)" : nullptr);
+            if (i < 12u) IOSleep(12);
+        }
+        __atomic_store_n(&gBlTarget, targetLvl, __ATOMIC_RELEASE);
         if (!restored) {
             cleanCycle = false;
             gPanelResult.lastFailure = "restore";
             IOSleep(16);
+            uint32_t bl[2] = { 0xc0390003u, 0x51u | (((targetLvl >> 8) & 0xffu) << 8) | ((targetLvl & 0xffu) << 16) };
             restored = dsi0SendDma(dsi, pkt, bl, 2u, 8u, "DCS_BL(retry)");
         }
         recordDcs(restored, 4u, "restoreRetry");
         gPanelAsleep = false;
         opd2515_disp::vblankResume(&gVblank);
-        sm8845_usbcon_printf("\r\n[dpu] panel WAKE OUT dma=0x%x (0x11, 0x29, bl=%d%%, ulps=%u)\r\n",
-                             gPanelResult.dcsMask, pct, __atomic_load_n(&gUlpsActive, __ATOMIC_ACQUIRE));
+        sm8845_usbcon_printf("\r\n[dpu] panel WAKE OUT dma=0x%x (0x11, 0x29, bl=%d%% dbv=%u, ulps=%u)\r\n",
+                             gPanelResult.dcsMask, pct, targetLvl, __atomic_load_n(&gUlpsActive, __ATOMIC_ACQUIRE));
     }
     const uint32_t active = __atomic_load_n(&gUlpsActive, __ATOMIC_ACQUIRE);
     const bool complete = sleepIn
@@ -1312,6 +1355,7 @@ int opd2515DpuUsbconCmd(const char *line) {
             "  dpu hbm <3516..4094> - set BOE XN254 HBM brightness (0xdbe..0xffe)\r\n"
             "  dpu fps [60|90|120|144] - query or switch BOE XN254 hardware refresh rate\r\n"
             "  dpu ulps [on|off|test|status] - DSI0 sleep ULPS hot-switch & self-test\r\n"
+            "  dpu timing - swap, prepare and vsync statistics\r\n"
             "  dpu vblank [on|off|status] - DPU 13.0 INTF_1 hardware VBlank IRQ status & hot-toggle\r\n");
         sm8845_usbcon_printf(
             "  dpu idle [off|rate <0|60|90>|refresh <0..60>] - slow down while the picture is still\r\n");
@@ -1331,6 +1375,20 @@ int opd2515DpuUsbconCmd(const char *line) {
             "\r\n[dpu] direct: live=%u state=0x%08x bank=CB%u flips=%u faults=%u lastIova=0x%08x stride=%u CTL_FLUSH=0x%08x CB_FSR=0x%08x\r\n",
             gDir.live ? 1u : 0u, native_ufs_dpu_state, gDir.bank,
             gDir.flipCount, gDir.faultCount, gDir.lastIova, gDir.lastStride, fl, fsr);
+        return 1;
+    }
+    if (strcmp(arg, "timing") == 0) {
+        sm8845_usbcon_printf("[dpu] backlight active=%d requests=%u pct=%d target=%u\r\n",
+            opd2515_backlight27_is_active(), opd2515_backlight27_requests(),
+            (int)__atomic_load_n(&gBlCurPct, __ATOMIC_ACQUIRE),
+            (unsigned)__atomic_load_n(&gBlTarget, __ATOMIC_ACQUIRE));
+        char *report = static_cast<char *>(IOMallocData(512));
+        if (!report) return 1;
+        report[0] = 0;
+        native_legacy_prepare_report(report, 512);
+        report[511] = 0;
+        sm8845_usbcon_printf("[dpu] %s\r\n", report);
+        IOFreeData(report, 512);
         return 1;
     }
     if (strcmp(arg, "idle") == 0 || strncmp(arg, "idle ", 5) == 0) {
@@ -1801,6 +1859,12 @@ void opd2515_dpu_set_backlight(int pct) {
         __atomic_store_n(&gBlTarget, 0u, __ATOMIC_RELEASE);
         launchWorker(kMaskBlSet);
     }
+}
+void opd2515_dpu_set_restore_backlight_pct(int pct) {
+    if (pct < 5) pct = 5;
+    if (pct > 100) pct = 100;
+    __atomic_store_n(&gBlCurPct, pct, __ATOMIC_RELEASE);
+    __atomic_store_n(&gBlTarget, opd2515_bl::dbv(pct), __ATOMIC_RELEASE);
 }
 void opd2515_dpu_set_backlight_pct(int pct) { requestBacklight(pct, true); }
 void opd2515_dpu_als_backlight_pct(int pct) { requestBacklight(pct, false); }

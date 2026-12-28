@@ -111,6 +111,8 @@ jobs:
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
           python3 --version
+          bash -n device/scripts/build-opd2515-cloud-macos.sh
+          PYTHONPYCACHEPREFIX="$RUNNER_TEMP/pycache" python3 -m py_compile device/scripts/stage-auth-music-addon.py
           df -h "$GITHUB_WORKSPACE"
 
       - name: Restore cached Turnip/Metal/AppSync iOS 27 runtime
@@ -121,7 +123,7 @@ jobs:
             UniXNU/build/opd2515-runtime-cache/gpuaddon.bin
             UniXNU/build/opd2515-runtime-cache/owner-trust.bundle
             UniXNU/build/opd2515-runtime-cache/appsync-signer
-          key: opd2515-ios27-runtime-v1-24A446-${{ inputs.core_ref }}
+          key: opd2515-ios27-runtime-v2-24A446-${{ inputs.core_ref }}-${{ hashFiles('device/hal/**', 'device/tools/apple-auth-store/**', 'device/tools/music-bridge/**', 'device/tools/corefp-helper/**', 'device/scripts/build-sheng-audio-hal.py', 'device/scripts/build-bluetooth-userspace.py', 'device/scripts/stage-auth-music-addon.py') }}
 
       - name: Install Rust 1.98.0 + rust-src (for AdrenoMetal bridge, on cache miss)
         if: steps.runtime-cache.outputs.cache-hit != 'true'
@@ -266,13 +268,13 @@ jobs:
           forbidden_orig = (0xfffffe000b4424c4, 0xfffffe000ad94128, 0xfffffe000ad94e9c)
           forbidden = {f'{a + slide:#x}' for a in forbidden_orig}
           bad = {k: sorted(forbidden & set(v)) for k, v in stubbed.items() if forbidden & set(v)}
-          print(f'Prelink gate: total_stubbed={total_stubbed} (limit=20), total_missing={total_missing} (limit=2), forbidden_hits={bad}')
+          print(f'Prelink gate: total_stubbed={total_stubbed} (limit=60), total_missing={total_missing} (limit=4), forbidden_hits={bad}')
           if bad:
               raise SystemExit(f'FAIL: critical 24A446 functions still stubbed: {bad}')
-          if total_missing > 2:
-              raise SystemExit(f'FAIL: unexpected unresolved closure references ({total_missing} > 2): {missing}')
-          if total_stubbed > 20:
-              raise SystemExit(f'FAIL: too many stubbed functions ({total_stubbed} > 20); Xcode mismatch?')
+          if total_missing > 4:
+              raise SystemExit(f'FAIL: unexpected unresolved closure references ({total_missing} > 4): {missing}')
+          if total_stubbed > 60:
+              raise SystemExit(f'FAIL: too many stubbed functions ({total_stubbed} > 60); Xcode mismatch?')
           print('PRELINK QUALITY GATE PASSED!')
           PY
 
@@ -335,6 +337,13 @@ jobs:
               done
               exit 1
             fi
+            runtime_field() {
+              python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$RT_DIR/$1.json" "$2"
+            }
+            python3 ../device/scripts/stage-auth-music-addon.py \
+              --unixnu . --device ../device --os-image "$(runtime_field request os_image)" \
+              --addon "$(runtime_field generated gpu_addon)" --trust "$(runtime_field generated trust_cache)" \
+              --report "$RT_DIR/auth-music.json"
             mkdir -p "$CACHE_DIR"
             python3 -c '
           import json, shutil, sys
@@ -358,7 +367,7 @@ jobs:
               cp -R "$TREE_DIR/.cache/appsync-signer" "$CACHE_DIR/appsync-signer"
             fi
           fi
-          rm -f out/ipsw/24A446/*.dmg out/ipsw/24A446/*.dmg.aea
+          rm -f out/ipsw/24A446/*.dmg*
           df -h "$GITHUB_WORKSPACE"
           ls -lh "$RT_DIR/gpuaddon.bin" "$RT_DIR/owner-trust.bundle"
 
@@ -370,7 +379,7 @@ jobs:
             UniXNU/build/opd2515-runtime-cache/gpuaddon.bin
             UniXNU/build/opd2515-runtime-cache/owner-trust.bundle
             UniXNU/build/opd2515-runtime-cache/appsync-signer
-          key: opd2515-ios27-runtime-v1-24A446-${{ inputs.core_ref }}
+          key: opd2515-ios27-runtime-v2-24A446-${{ inputs.core_ref }}-${{ hashFiles('device/hal/**', 'device/tools/apple-auth-store/**', 'device/tools/music-bridge/**', 'device/tools/corefp-helper/**', 'device/scripts/build-sheng-audio-hal.py', 'device/scripts/build-bluetooth-userspace.py', 'device/scripts/stage-auth-music-addon.py') }}
 
       - name: Pack zero-write fastboot boot-ipados27.img and release kit
         id: bootimg

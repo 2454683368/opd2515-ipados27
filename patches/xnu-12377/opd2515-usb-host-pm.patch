@@ -1,0 +1,123 @@
+# OPD2515 USB host IOServicePM arm64e OSMemberFunctionCast override check (D8) + PORTON.
+# Extracted from OPPO 0032-opd2515-usbcon-host-suspend-and-pm.patch (IOServicePM.cpp hunks only;
+# sm8845_usbcon.c hunks from 0032/0046/0051 are already squashed in opd2515-dwc3-usbcon.patch).
+diff --git a/iokit/Kernel/IOServicePM.cpp b/iokit/Kernel/IOServicePM.cpp
+index cd18d0d..f1e13ba 100644
+--- a/iokit/Kernel/IOServicePM.cpp
++++ b/iokit/Kernel/IOServicePM.cpp
+@@ -62,6 +62,85 @@
+ #include "IOServicePMPrivate.h"
+ #include "IOKitKernelInternal.h"
+ 
++#if __has_feature(ptrauth_calls)
++#include <ptrauth.h>
++#endif
++
++/* OPD2515 Phase A1.2: arm64e OSMemberFunctionCast override check (D8) + PORTON for USB host stack. */
++extern "C" const uintptr_t opd_pm_iosvt[] __asm__("__ZTV9IOService");
++extern "C" void opd_pm_pcd(void) __asm__("__ZN9IOService15powerChangeDoneEm");
++extern "C" void opd_pm_did(void) __asm__("__ZN9IOService21powerStateDidChangeToEmmPS_");
++extern "C" void opd_pm_will(void) __asm__("__ZN9IOService22powerStateWillChangeToEmmPS_");
++
++static volatile uint32_t gOpdUsbPmActive = 0;
++static int gOpdPmSlot[3] = { -1, -1, -1 };
++
++extern "C" void opd2515_pm_set_usb_host_active(int active);
++
++extern "C" void
++opd2515_pm_set_usb_host_active(int active)
++{
++	os_atomic_store(&gOpdUsbPmActive, active ? 1u : 0u, release);
++}
++
++static bool
++opd_pm_is_usb_host_svc(const IOService *service)
++{
++	if (!os_atomic_load(&gOpdUsbPmActive, acquire) || !service) {
++		return false;
++	}
++	for (const OSMetaClass *m = service->getMetaClass(); m; m = m->getSuperClass()) {
++		const OSSymbol *kmod = m->getKmodName();
++		const char *k = kmod ? kmod->getCStringNoCopy() : NULL;
++		if (k && (!strncmp(k, "com.apple.driver.usb.", 21) ||
++		    !strcmp(k, "com.apple.iokit.IOUSBHostFamily") ||
++		    !strcmp(k, "com.apple.iokit.IOUSBMassStorageDriver"))) {
++			return true;
++		}
++	}
++	return false;
++}
++
++static uintptr_t
++opd_pm_strip_fn(const void *p)
++{
++#if __has_feature(ptrauth_calls)
++	return (uintptr_t)ptrauth_strip((void *)(uintptr_t)p, ptrauth_key_function_pointer);
++#else
++	return (uintptr_t)p;
++#endif
++}
++
++static bool
++opd_pm_overrides(const IOService *service, int which)
++{
++	static void (*const kTarget[3])(void) = { opd_pm_pcd, opd_pm_did, opd_pm_will };
++	if (which < 0 || which >= 3 || !opd_pm_is_usb_host_svc(service)) {
++		return false;
++	}
++	const uintptr_t target = opd_pm_strip_fn((const void *)kTarget[which]);
++	if (gOpdPmSlot[which] == -1) {
++		int found = -2, hits = 0;
++		for (int i = 2; i < 2 + 400; i++) {
++			if (opd_pm_strip_fn((const void *)opd_pm_iosvt[i]) == target) {
++				found = i;
++				hits++;
++			}
++		}
++		gOpdPmSlot[which] = (hits == 1) ? found : -2;
++	}
++	if (gOpdPmSlot[which] < 0) {
++		return false;
++	}
++	const void *vt_raw = *(void * const *)service;
++#if __has_feature(ptrauth_calls)
++	const uintptr_t *vt = (const uintptr_t *)ptrauth_strip((void *)(uintptr_t)vt_raw, ptrauth_key_cxx_vtable_pointer);
++#else
++	const uintptr_t *vt = (const uintptr_t *)vt_raw;
++#endif
++	return opd_pm_strip_fn((const void *)vt[gOpdPmSlot[which] - 2]) != target;
++}
++
+ #if USE_SETTLE_TIMER
+ static void settle_timer_expired(thread_call_param_t, thread_call_param_t);
+ #endif
+@@ -512,6 +591,8 @@ IOService::PMinit( void )
+ 		    OSMemberFunctionCast(void (*)(void),
+ 		    this, &IOService::powerChangeDone)) {
+ 			fPCDFunctionOverride = true;
++		} else if (opd_pm_overrides(this, 0)) {
++			fPCDFunctionOverride = true;
+ 		}
+ 
+ #if PM_VARS_SUPPORT
+@@ -1346,7 +1427,8 @@ IOService::handleRegisterPowerDriver( IOPMRequest * request )
+ 		    ((OSMemberFunctionCast(void (*)(void),
+ 		    root, &IOService::powerStateWillChangeTo)) !=
+ 		    ((OSMemberFunctionCast(void (*)(void),
+-		    this, &IOService::powerStateWillChangeTo))))) {
++		    this, &IOService::powerStateWillChangeTo)))) ||
++		    opd_pm_overrides(this, 1) || opd_pm_overrides(this, 2)) {
+ 			if (fInterestedDrivers->findItem(powerDriver) == NULL) {
+ 				PM_LOCK();
+ 				fInterestedDrivers->appendNewInformee(powerDriver);
+@@ -2914,6 +2996,10 @@ IOService::computeDesiredState( unsigned long localClamp, bool computeOnly )
+ 	newPowerState = StateMax(newPowerState, localClamp);
+ 	newPowerState = StateMax(newPowerState, fTempClampPowerState);
+ 
++	if (newPowerState != fHighestPowerState && metaCast("AppleUSBHostPort") && opd_pm_is_usb_host_svc(this)) {
++		newPowerState = fHighestPowerState;
++	}
++
+ 	// Limit check against max power override.
+ 
+ 	newPowerState = StateMin(newPowerState, fOverrideMaxPowerState);

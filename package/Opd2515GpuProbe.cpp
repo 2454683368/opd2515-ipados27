@@ -927,7 +927,10 @@ bool loadFirmware() {
         if (native_ufs_part_find("unixnu_esp", &espLun, &espFirst, &espBlocks)) break;
         IOSleep(100);
     }
-    Firmware fw = {};
+    // Keep the ~584 B Firmware/ZapLayout scratch off the kernel thread stack.
+    // loadFirmware() is serialized by `state`, so a single static buffer is enough.
+    static Firmware fw;
+    fw = {};
     const bool ok =
         !opd2515_fw_read_part_file("unixnu_esp", "EFI/UniXNU/Firmware/gen80900_gmu.bin", &fw.gmu.bytes, &fw.gmu.size) &&
         fw.gmu.bytes && fw.gmu.size >= sizeof(FwBlock) && fw.gmu.size <= (4u << 20) &&
@@ -1795,7 +1798,10 @@ static bool gpuIsUiActive(uint64_t nowAbs) {
     uint64_t uiNs = 0ULL;
     if (fastSwapAbs != 0ULL && nowAbs > fastSwapAbs) {
         absolutetime_to_nanoseconds(nowAbs - fastSwapAbs, &uiNs);
-        if (uiNs < 50ULL * NSEC_PER_MSEC &&
+        const uint64_t lastInput = touchAbs > hidAbs ? touchAbs : hidAbs;
+        uint64_t age = 0;
+        if (lastInput && nowAbs > lastInput) absolutetime_to_nanoseconds(nowAbs - lastInput, &age);
+        if (lastInput && age < 900ULL * NSEC_PER_MSEC && uiNs < 50ULL * NSEC_PER_MSEC &&
             __atomic_load_n(&opd2515_ui_swap_boost, __ATOMIC_ACQUIRE) != 0u) return true;
     }
     if (touchAbs != 0ULL && nowAbs > touchAbs) {
