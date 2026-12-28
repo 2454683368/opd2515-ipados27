@@ -18,10 +18,13 @@ extern "C" {
 kern_return_t OSKextLoadKextWithIdentifier(const char *);
 void opd2515_dpu_set_backlight(int pct);
 void opd2515_dpu_set_backlight_raw_dbv(uint32_t level);
+void opd2515_dpu_set_restore_backlight_pct(int pct);
 int opd2515_dpu_get_backlight_pct(void);
 void opd2515_backlight_publish(int pct);
 void opd2515_backlight27_probe(void);
 void opd2515_backlight_set_screen_off(int off);
+void opd2515_backlight_prepare_wake_pct(void);
+void opd2515_backlight_request_lock_fade(void);
 int opd2515_backlight27_is_active(void);
 uint32_t opd2515_backlight27_requests(void);
 void opd2515_buttons_set_screen_off(int off, const char *reason);
@@ -35,43 +38,92 @@ IOLock *gLock;
 thread_call_t gScreenCall;
 volatile int32_t gPendingOff = -1;
 int gLastPct = 55;
+int gSteadyPct = 55;
+int gPendingDropPct = 0;
+bool gFadeInProgress = false;
+uint64_t gPendingDropAbs = 0;
+uint64_t gWakeIgnoreDimUntil = 0;
 uint32_t gRequests = 0;
 uint64_t gManualOffUntil = 0;
+
+constexpr uint64_t kSteadyDropNs = 1500000000ULL;
+constexpr uint64_t kWakeIgnoreDimNs = 450000000ULL;
+
+void maybePromotePendingDropLocked(uint64_t now) {
+    if (gPendingDropPct <= 0 || gPendingDropAbs == 0ULL || now < gPendingDropAbs) return;
+    uint64_t ns = 0ULL;
+    absolutetime_to_nanoseconds(now - gPendingDropAbs, &ns);
+    if (ns >= kSteadyDropNs) {
+        gSteadyPct = gPendingDropPct;
+        gPendingDropPct = 0;
+        gPendingDropAbs = 0ULL;
+    }
+}
+
+void trackSteadyPctLocked(int pct, uint64_t now) {
+    gLastPct = pct;
+    if (pct >= gSteadyPct) {
+        gSteadyPct = pct;
+        gPendingDropPct = 0;
+        gPendingDropAbs = 0ULL;
+    } else if (pct != gPendingDropPct) {
+        gPendingDropPct = pct;
+        gPendingDropAbs = now;
+    }
+}
 
 void screenTransitionWork(thread_call_param_t, thread_call_param_t) {
     for (;;) {
         IOLockLock(gLock);
         const int32_t want = gPendingOff;
         gPendingOff = -1;
-        const int startPct = gLastPct > 0 ? gLastPct : 55;
+        gFadeInProgress = (want == 1);
+        const int startPct = gLastPct > 0 ? gLastPct : (gSteadyPct > 0 ? gSteadyPct : 55);
         IOLockUnlock(gLock);
         if (want != 0 && want != 1) break;
         if (want == 1) {
-            // Smooth ~288 ms Gamma-2.0 OLED fade-out down to DBV 0 using raw DCS 0x51 writes
-            // so gLastPct and gBlCurPct are never clobbered before wake restoration.
+            // Smooth ~240 ms Gamma-2.0 OLED fade-out down to DBV 0 using raw DCS 0x51 writes.
+            // Starts from current gLastPct (never flashes brighter) while keeping gSteadyPct
+            // untouched so CoreBrightness's rapid pre-lock dim ramp never traps wake at 5%.
             bool aborted = false;
             if (__atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) == 0u) {
                 const uint32_t startDbv = opd2515_bl::dbv(startPct);
-                for (int i = 23; i >= 0; --i) {
+                for (int i = 19; i >= 0; --i) {
                     IOLockLock(gLock);
                     const bool wakePending = (gPendingOff == 0);
-                    const int restorePct = gLastPct > 0 ? gLastPct : 55;
+                    const int restorePct = gSteadyPct >= 5 ? gSteadyPct : 55;
+                    if (wakePending) {
+                        gLastPct = restorePct;
+                        gPendingDropPct = 0;
+                        gPendingDropAbs = 0ULL;
+                        gFadeInProgress = false;
+                    }
                     IOLockUnlock(gLock);
                     if (wakePending) {
-                        opd2515_dpu_set_backlight_raw_dbv(opd2515_bl::dbv(restorePct));
+                        const uint32_t targetDbv = opd2515_bl::dbv(restorePct);
+                        const uint32_t curDbv = (startDbv * static_cast<uint32_t>(i + 1) * static_cast<uint32_t>(i + 1)) / (20u * 20u);
+                        const int32_t delta = static_cast<int32_t>(targetDbv) - static_cast<int32_t>(curDbv);
+                        for (uint32_t step = 1u; step <= 6u; ++step) {
+                            const uint32_t dbv = (step == 6u)
+                                ? targetDbv
+                                : static_cast<uint32_t>(static_cast<int32_t>(curDbv) + (delta * static_cast<int32_t>(step)) / 6);
+                            opd2515_dpu_set_backlight_raw_dbv(dbv);
+                            if (step < 6u) IOSleep(10);
+                        }
+                        opd2515_dpu_set_restore_backlight_pct(restorePct);
                         aborted = true;
                         break;
                     }
-                    const uint32_t dbv = (startDbv * static_cast<uint32_t>(i) * static_cast<uint32_t>(i)) / (24u * 24u);
+                    const uint32_t dbv = (startDbv * static_cast<uint32_t>(i) * static_cast<uint32_t>(i)) / (20u * 20u);
                     opd2515_dpu_set_backlight_raw_dbv(dbv);
                     IOSleep(12);
                 }
             }
-            if (aborted) continue;
             IOLockLock(gLock);
+            gFadeInProgress = false;
             const bool wakeAfterFade = (gPendingOff == 0);
             IOLockUnlock(gLock);
-            if (wakeAfterFade) continue;
+            if (aborted || wakeAfterFade) continue;
             opd2515_buttons_set_screen_off(1, "bl");
         } else {
             opd2515_buttons_set_screen_off(0, "bl");
@@ -171,8 +223,10 @@ public:
             n ? pctFromFixedNits(signedValue) :
             level ? pctFromSlider(value) : pctFromMilliNits(value));
         __atomic_add_fetch(&gRequests, 1u, __ATOMIC_RELAXED);
+        const uint64_t now = mach_absolute_time();
         IOLockLock(gLock);
         bool enterWork = false;
+        maybePromotePendingDropLocked(now);
         if (pct == 0) {
             if (__atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) == 0u || gPendingOff == 0) {
                 scheduleScreenStateLocked(1);
@@ -180,12 +234,17 @@ public:
             }
         } else {
             const uint32_t off = __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE);
-            if (!off || mach_absolute_time() >= gManualOffUntil) {
-                gLastPct = pct;
-                if (off || gPendingOff == 1) {
+            if (!off || now >= gManualOffUntil) {
+                if (!off && now < gWakeIgnoreDimUntil && pct <= 5 && gSteadyPct >= 15) {
+                    // Ignore CoreBrightness stale 5% tail immediately after wake.
+                    IOLockUnlock(gLock);
+                    return kIOReturnSuccess;
+                }
+                trackSteadyPctLocked(pct, now);
+                if (off || gPendingOff == 1 || gFadeInProgress) {
                     gManualOffUntil = 0;
-                    // Override any queued OFF and wake through the unified screen-state owner
-                    // so DPU ULPS, Goodix touch, and backlight come up together.
+                    // Override any queued or in-progress OFF fade and wake through the unified
+                    // screen-state owner so DPU ULPS, Goodix touch, and backlight come up together.
                     scheduleScreenStateLocked(0);
                     enterWork = true;
                 } else {
@@ -218,31 +277,69 @@ OSDefineDefaultStructors(Opd2515Backlight27, IOService)
 
 extern "C" void opd2515_backlight_publish(int pct) {
     if (!gLock) return;
+    const uint64_t now = mach_absolute_time();
     IOLockLock(gLock);
+    maybePromotePendingDropLocked(now);
     if (gService && !__atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) &&
-        pct == opd2515_dpu_get_backlight_pct() && pct > 0 && gPendingOff != 1) {
-        gLastPct = pct;
+        pct == opd2515_dpu_get_backlight_pct() && pct > 0 && gPendingOff != 1 && !gFadeInProgress) {
+        trackSteadyPctLocked(pct, now);
         publish(gService, pct);
     }
     IOLockUnlock(gLock);
 }
 
+extern "C" void opd2515_backlight_prepare_wake_pct(void) {
+    if (!gLock) return;
+    IOLockLock(gLock);
+    const int restore = gSteadyPct >= 5 ? gSteadyPct : 55;
+    gLastPct = restore;
+    gPendingDropPct = 0;
+    gPendingDropAbs = 0ULL;
+    IOLockUnlock(gLock);
+    opd2515_dpu_set_restore_backlight_pct(restore);
+}
+
+extern "C" void opd2515_backlight_request_lock_fade(void) {
+    if (!gLock || !gScreenCall) return;
+    const uint64_t now = mach_absolute_time();
+    IOLockLock(gLock);
+    bool enterWork = false;
+    maybePromotePendingDropLocked(now);
+    if (__atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) == 0u && gPendingOff != 1) {
+        scheduleScreenStateLocked(1);
+        enterWork = true;
+    }
+    IOLockUnlock(gLock);
+    if (enterWork) thread_call_enter(gScreenCall);
+}
+
 extern "C" void opd2515_backlight_set_screen_off(int off) {
     if (!gLock) return;
+    const uint64_t now = mach_absolute_time();
     IOLockLock(gLock);
     // Direct screen transition supersedes any stale queued opposite request.
     if (gPendingOff == (off ? 0 : 1)) {
         gPendingOff = -1;
     }
+    int targetPct = 0;
     if (off) {
+        maybePromotePendingDropLocked(now);
         uint64_t grace = 0;
         nanoseconds_to_absolutetime(250000000ULL, &grace);
-        gManualOffUntil = mach_absolute_time() + grace;
+        gManualOffUntil = now + grace;
+        gWakeIgnoreDimUntil = 0ULL;
     } else {
-        gManualOffUntil = 0;
+        gManualOffUntil = 0ULL;
+        const int restore = gSteadyPct >= 5 ? gSteadyPct : 55;
+        gLastPct = restore;
+        gPendingDropPct = 0;
+        gPendingDropAbs = 0ULL;
+        uint64_t ignore = 0;
+        nanoseconds_to_absolutetime(kWakeIgnoreDimNs, &ignore);
+        gWakeIgnoreDimUntil = now + ignore;
+        targetPct = restore;
     }
     __atomic_store_n(&native_legacy_panel_off, off ? 1u : 0u, __ATOMIC_RELEASE);
-    const int targetPct = off ? 0 : (gLastPct > 0 ? gLastPct : 55);
     opd2515_dpu_set_backlight(targetPct);
     if (gService) publish(gService, targetPct);
     IOLockUnlock(gLock);
@@ -264,6 +361,7 @@ extern "C" void opd2515_backlight27_probe(void) {
     if (!gScreenCall) gScreenCall = thread_call_allocate(screenTransitionWork, nullptr);
     const int cur = opd2515_dpu_get_backlight_pct();
     gLastPct = cur > 0 ? cur : 55;
+    gSteadyPct = gLastPct > 15 ? gLastPct : 55;
     IOService *provider = IOService::getPlatform();
     const OSSymbol *name = OSSymbol::withCStringNoCopy("AppleARMBacklight");
     const OSMetaClass *base = name ? OSMetaClass::getMetaClassWithName(name) : nullptr;
