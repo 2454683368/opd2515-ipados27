@@ -650,9 +650,11 @@ static int config_param(struct qcom_iris_session *s, uint32_t type, bool input)
     case HFI_PROP_TIER: s->src_subcr.tier = cap_value(s, s->codec == QcomIrisCodecAv1 ? QcomIrisCapTierAv1 : QcomIrisCapTier);
         return property_u32(s, type, port_of(s, true), HFI_PAYLOAD_U32_ENUM, s->src_subcr.tier);
     case HFI_PROP_AV1_FILM_GRAIN_PRESENT:
-        return property_u32(s, type, port, HFI_PAYLOAD_U32, cap_value(s, QcomIrisCapFilmGrain));
+        s->src_subcr.film_grain = cap_value(s, QcomIrisCapFilmGrain);
+        return property_u32(s, type, port_of(s, true), HFI_PAYLOAD_U32_ENUM, s->src_subcr.film_grain);
     case HFI_PROP_AV1_SUPER_BLOCK_ENABLED:
-        return property_u32(s, type, port, HFI_PAYLOAD_U32, cap_value(s, QcomIrisCapSuperBlock));
+        s->src_subcr.super_block = cap_value(s, QcomIrisCapSuperBlock);
+        return property_u32(s, type, port_of(s, true), HFI_PAYLOAD_U32_ENUM, s->src_subcr.super_block);
     case HFI_PROP_OPB_ENABLE: return property_u32(s, type, port, HFI_PAYLOAD_U32, 1);   /* NV12 output: split mode */
     case HFI_PROP_COLOR_FORMAT:   /* iris_hfi_gen2_set_colorformat: NV12, or P010 for a 10-bit stream (linear, as NV12) */
         return property_u32(s, type, port, HFI_PAYLOAD_U32_ENUM,
@@ -686,6 +688,7 @@ static const uint32_t enc_in[] = {HFI_PROP_COLOR_FORMAT, HFI_PROP_RAW_RESOLUTION
 static const uint32_t enc_out[] = {HFI_PROP_BITSTREAM_RESOLUTION, HFI_PROP_CROP_OFFSETS, HFI_PROP_FRAME_RATE};
 static const uint32_t dec_sub_in[] = {HFI_PROP_NO_OUTPUT};
 static const uint32_t dec_sub_out_avc[] = {HFI_PROP_PICTURE_TYPE, HFI_PROP_CABAC_SESSION};
+static const uint32_t dec_sub_out_av1[] = {HFI_PROP_PICTURE_TYPE, HFI_PROP_WORST_COMPRESSION_RATIO, HFI_PROP_WORST_COMPLEXITY_FACTOR};
 static const uint32_t dec_sub_out_other[] = {HFI_PROP_PICTURE_TYPE};
 
 static void input_params(const struct qcom_iris_session *s, const uint32_t **list, unsigned *n)
@@ -747,8 +750,8 @@ static int subscribe_change_param(struct qcom_iris_session *s, bool input)
         case HFI_PROP_PROFILE: v[0] = p->profile; break;
         case HFI_PROP_LEVEL: v[0] = p->level; break;
         case HFI_PROP_TIER: v[0] = p->tier; break;
-        case HFI_PROP_AV1_FILM_GRAIN_PRESENT: v[0] = cap_value(s, QcomIrisCapFilmGrain); break;
-        case HFI_PROP_AV1_SUPER_BLOCK_ENABLED: v[0] = cap_value(s, QcomIrisCapSuperBlock); break;
+        case HFI_PROP_AV1_FILM_GRAIN_PRESENT: v[0] = p->film_grain; break;
+        case HFI_PROP_AV1_SUPER_BLOCK_ENABLED: v[0] = p->super_block; break;
         default: continue;
         }
         r = property(s, list[i], raw, size == 8 ? HFI_PAYLOAD_64_PACKED : HFI_PAYLOAD_U32, v, size);
@@ -765,6 +768,7 @@ static int subscribe_property(struct qcom_iris_session *s, bool input)
     unsigned n;
     if (input) {list = dec_sub_in; n = COUNT(dec_sub_in);}
     else if (s->codec == QcomIrisCodecH264) {list = dec_sub_out_avc; n = COUNT(dec_sub_out_avc);}
+    else if (s->codec == QcomIrisCodecAv1) {list = dec_sub_out_av1; n = COUNT(dec_sub_out_av1);}
     else {list = dec_sub_out_other; n = COUNT(dec_sub_out_other);}
     uint32_t payload[8] = {HFI_MODE_PROPERTY};
     for (unsigned i = 0; i < n; ++i) payload[i + 1] = list[i];

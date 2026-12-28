@@ -46,7 +46,7 @@ static const char lite_jobs[]=
  // Advice and statistics services with nothing to advise on here (untagged-3f2bd680: PerfPowerServices alone held 1.8 of 7 CPUs while it
  // wrote its power database, BackgroundShortcutRunner 0.3 to 0.5 all boot, duetexpertd 0.17 in Safari). Temporarily disabled to measure.
  "com.apple.PerfPowerServices,com.apple.PerfPowerServicesExtended,com.apple.perfpowermetricd,com.apple.siriinferenced,"
- "com.apple.siriknowledged,com.apple.siriactionsd,com.apple.duetexpertd,com.apple.modelcatalogd";
+ "com.apple.siriknowledged,com.apple.modelcatalogd";
 // lite=3: daily-driver power-saving profile for Wave 4+5 with Apple ID, iCloud, App Store, and Apple Music enabled.
 // Keeps identityservicesd, adid, amsengagementd, icloud, and maild alive while still disabling CPU-hog telemetry,
 // Siri indexing, and SEP-only fairplayd.A2 (which AppleAuthStore requires disabled).
@@ -58,7 +58,7 @@ static const char auth_lite_jobs[]=
  "com.apple.fairplayd.A2,com.apple.fairplayd.H2,com.apple.lskdd,com.apple.mobile.obliteration,com.apple.coreduetd,"
  "com.apple.aonsensed,com.apple.seputil,"
  "com.apple.PerfPowerServices,com.apple.PerfPowerServicesExtended,com.apple.perfpowermetricd,com.apple.siriinferenced,"
- "com.apple.siriknowledged,com.apple.siriactionsd,com.apple.duetexpertd,com.apple.modelcatalogd";
+ "com.apple.siriknowledged,com.apple.modelcatalogd";
 // The board's always-on switches (pexpert/gen/bootargs.c reads them after the command line, which wins), so the boot loader's line,
 // at most 1000 bytes, carries only what changes between images: the staged system apps' view over /Applications (their icons), the
 // data-protection class kept on the unencrypted Data volume (PosterBoard's wallpaper store), and the camera daemon off (no camera:
@@ -97,7 +97,7 @@ char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 uefi-watchd
     " dpu-hw-vblank=1 opd-dispidle=1 opd-quiet=1 opd-gpu-restart=1"
     " bluetooth=1 audio=5 vt-paravirt=1 opd-stage7=2 opd-fastchg=61"
     " ios-auth-compat=1 ios-store-compat=1 music-bridge=1 unixnu-fp-pager=1"
-    " vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd,absd,appleaccountd,accountsd,Preferences,cdpd,cloudd,apsd,identityservicesd,mobileactivationd,familycircled,passd,ind,Setup,PurpleBuddy,AppStore,appstored,itunesstored,itunescloudd,storekitd,amsaccountsd,amsengagementd,jetpackassetd,promotedcontentd,adprivacyd,appstorecomponentsd,clipserviced,managedappdistributiond,Music,musicd,corebrightnessd,ControlCenter,backboardd,audiomxd,mediaplaybackd,mediaserverd,AudioConverterService,Weather,weatherd,WeatherWidget,bluetoothd,BlueTool,sharingd,rapportd,wifip2pd"
+    " vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd,absd,appleaccountd,accountsd,Preferences,cdpd,cloudd,apsd,identityservicesd,mobileactivationd,familycircled,passd,ind,Setup,PurpleBuddy,AppStore,appstored,itunesstored,itunescloudd,storekitd,amsaccountsd,amsengagementd,jetpackassetd,promotedcontentd,adprivacyd,appstorecomponentsd,clipserviced,managedappdistributiond,Music,musicd,Weather,weatherd,WeatherWidget,bluetoothd,BlueTool,sharingd,rapportd,wifip2pd"
 #endif
     ;
 static char policy[2048],jobs[200],enable_jobs[200];
@@ -536,6 +536,71 @@ static int opd2515_reset_icon_cache_once(proc_t p, uint64_t scratch) {
  return err;
 }
 
+// Idempotently ensure standard iOS 27 container root directories exist on persistent p16.
+// Existing directories and user data are never modified or removed; chown only runs on newly created dirs.
+static int opd2515_ensure_container_dirs(proc_t p, uint64_t scratch) {
+ static const struct {
+  const char *path;
+  uid_t uid;
+  gid_t gid;
+ } dirs[] = {
+  {"/private/var/vm", 0, 0},
+  {"/private/var/containers", 0, 0},
+  {"/private/var/containers/Bundle", 0, 0},
+  {"/private/var/containers/Data", 0, 0},
+  {"/private/var/containers/Data/InternalDaemon", 0, 0},
+  {"/private/var/containers/Data/System", 0, 0},
+  {"/private/var/containers/Shared", 0, 0},
+  {"/private/var/containers/Shared/SystemGroup", 0, 0},
+  {"/private/var/containers/Temp", 0, 0},
+  {"/private/var/mobile/Containers", 501, 501},
+  {"/private/var/mobile/Containers/Data", 501, 501},
+  {"/private/var/mobile/Containers/Data/Application", 501, 501},
+  {"/private/var/mobile/Containers/Data/InternalDaemon", 501, 501},
+  {"/private/var/mobile/Containers/Data/PluginKitPlugin", 501, 501},
+  {"/private/var/mobile/Containers/Shared", 501, 501},
+  {"/private/var/mobile/Containers/Shared/AppGroup", 501, 501},
+  {"/private/var/mobile/Containers/Temp", 501, 501},
+ };
+ int created = 0;
+ int first_err = 0;
+ int32_t result = 0;
+ for (unsigned i = 0; i < sizeof(dirs) / sizeof(dirs[0]); ++i) {
+  int err = copyout(dirs[i].path, scratch, strlen(dirs[i].path) + 1);
+  if (err) {
+   if (!first_err) first_err = err;
+   continue;
+  }
+  struct mkdir_args md = {.path = scratch, .mode = 0755};
+  err = mkdir(p, &md, &result);
+  if (err == EEXIST) continue;
+  if (err) {
+   if (!first_err) first_err = err;
+   continue;
+  }
+  created++;
+  if (dirs[i].uid != 0 || dirs[i].gid != 0) {
+   struct open_args op = {.path = scratch, .flags = O_RDONLY | O_NOFOLLOW, .mode = 0};
+   err = open(p, &op, &result);
+   if (!err) {
+    int fd = result;
+    struct fchown_args own = {.fd = fd, .uid = dirs[i].uid, .gid = dirs[i].gid};
+    int oerr = fchown(p, &own, &result);
+    if (oerr && !first_err) first_err = oerr;
+    struct close_args cl = {.fd = fd};
+    int cerr = sys_close(p, &cl, &result);
+    if (cerr && !first_err) first_err = cerr;
+   } else if (!first_err) {
+    first_err = err;
+   }
+  }
+ }
+ if (&sm8845_usbcon_printf) {
+  sm8845_usbcon_printf("[boot] container-dirs created=%d err=%d\r\n", created, first_err);
+ }
+ return first_err;
+}
+
 int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  proc_t p=process;
  int enabled=0,error=0,fd=-1;int32_t result=0;
@@ -558,8 +623,10 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  if(setup==1)printf("sheng setup flags reset: Hello page on this boot\n");
  int loc_rc = opd2515_init_zh_hans_locale(p, scratch);
  int ico_rc = opd2515_reset_icon_cache_once(p, scratch);
+ int dir_rc = opd2515_ensure_container_dirs(p, scratch);
  (void)loc_rc;
  (void)ico_rc;
+ (void)dir_rc;
  if(!enabled && !jobs[0] && !enable_jobs[0] && !lite)return 0;
  policy[0]=0;strlcat(policy,policy_head,sizeof(policy));
  if(enabled)strlcat(policy,policy_watchdogd,sizeof(policy));
@@ -621,5 +688,8 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  sheng_watchdog_policy_status=error;
  if(lite==2 && !error)printf("sheng launch policy: disabled com.apple.iconservices.iconservicesagent\n");
  printf("sheng bring-up watchdogd launch policy: %d (hardware watchdog not implemented)\n",error);
+ if (&sm8845_usbcon_printf) {
+  sm8845_usbcon_printf("[boot] launchd-policy lite=%d rc=%d bytes=%zu\r\n", lite, error, strlen(policy));
+ }
  return error;
 }

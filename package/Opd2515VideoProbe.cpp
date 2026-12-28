@@ -1039,13 +1039,28 @@ static void doVideoStatus() {
     sm8845_usbcon_printf("[video] vt frames: to a Main 10 encoder in 10 bits=%u widened=%u | to decode, refused as too large=%u\r\n",
                          vt_host_ten_bit_frames, vt_host_widened_frames, vt_host_frames_too_large);
     const uint32_t tc = vt_host_trace_count;
-    if (tc > 0 && (vt_host_errors > 0 || native_video_fw_errors > 0)) {
-        const uint32_t start = tc > 4 ? tc - 4 : 0;
+    if (tc > 0) {
+        const uint32_t start = tc > 8 ? tc - 8 : 0;
         for (uint32_t i = start; i < tc; ++i)
             sm8845_usbcon_printf("[video] trace[%u]: %s\r\n", i, vt_host_trace[i % 64]);
+    }
+    if (native_video_fw_errors > 0) {
         for (uint32_t i = 0; i < native_video_fw_errors && i < 6; ++i)
             sm8845_usbcon_printf("[video] fwerr[%u]: %s\r\n", i, native_video_fw_error[i]);
     }
+}
+
+__attribute__((noinline))
+static void doVideoTrace() {
+    const uint32_t tc = vt_host_trace_count;
+    sm8845_usbcon_printf("\r\n[video] trace count=%u fw_errs=%u\r\n", tc, native_video_fw_errors);
+    if (tc > 0) {
+        const uint32_t start = tc > 32 ? tc - 32 : 0;
+        for (uint32_t i = start; i < tc; ++i)
+            sm8845_usbcon_printf("[video] trace[%u]: %s\r\n", i, vt_host_trace[i % 64]);
+    }
+    for (uint32_t i = 0; i < native_video_fw_errors && i < 6; ++i)
+        sm8845_usbcon_printf("[video] fwerr[%u]: %s\r\n", i, native_video_fw_error[i]);
 }
 
 __attribute__((noinline))
@@ -1059,7 +1074,7 @@ static void doVideoVtOn() {
                          rc, vt_paravirt_stage);
 }
 
-enum VideoCmd : uint32_t { kCmdNone = 0, kCmdRo = 1, kCmdBoot = 2, kCmdOff = 3, kCmdStatus = 4, kCmdVtOn = 5 };
+enum VideoCmd : uint32_t { kCmdNone = 0, kCmdRo = 1, kCmdBoot = 2, kCmdOff = 3, kCmdStatus = 4, kCmdVtOn = 5, kCmdTrace = 6 };
 static volatile uint32_t gPending = kCmdNone;
 static volatile uint32_t gBusy    = 0u;
 
@@ -1071,6 +1086,7 @@ static void videoWorker(void *, wait_result_t) {
     case kCmdOff:    doVideoOff();    break;
     case kCmdStatus: doVideoStatus(); break;
     case kCmdVtOn:   doVideoVtOn();   break;
+    case kCmdTrace:  doVideoTrace();  break;
     default: break;
     }
     __atomic_store_n(&gBusy, 0u, __ATOMIC_RELEASE);
@@ -1096,6 +1112,7 @@ static int parseVideoCmd(const char *line) {
         dispatchVideo(kCmdStatus); return 1;
     }
     if (strcmp(line, "video vt on") == 0)     { dispatchVideo(kCmdVtOn);   return 1; }
+    if (strcmp(line, "video trace") == 0)     { dispatchVideo(kCmdTrace);  return 1; }
     if (strncmp(line, "video keep", 10) == 0) {   // video keep [0|1]: the pool's surfaces stay ready between pictures; from the next session on
         const char *a = line + 10;
         while (*a == ' ') ++a;

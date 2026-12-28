@@ -268,21 +268,27 @@ static void addSensorPersonalities(void) {
 static void publishSensorDtNode(const char *name,uint32_t usage) {
     if(!name || !name[0])return;
     IORegistryEntry *product=IORegistryEntry::fromPath("/product",gIODTPlane);
-    if(!product)return;
+    if(!product) {
+        sm8845_usbcon_printf("[hid] dt /product/%s missing /product\r\n",name);
+        return;
+    }
     if(IORegistryEntry *existing=product->childFromPath(name,gIODTPlane)) {
+        sm8845_usbcon_printf("[hid] dt /product/%s exists\r\n",name);
         existing->release();
         product->release();
         return;
     }
     IORegistryEntry *node=OSTypeAlloc(IORegistryEntry);
+    bool ok=false;
     if(node && node->init()) {
         node->setName(name,gIODTPlane);
         node->setProperty("device_type",name);
         uint32_t usagePage=0xff00u;
         node->setProperty("device-usage-page",&usagePage,sizeof(usagePage));
         node->setProperty("device-usage",&usage,sizeof(usage));
-        (void)node->attachToParent(product,gIODTPlane);
+        ok=node->attachToParent(product,gIODTPlane);
     }
+    sm8845_usbcon_printf("[hid] dt /product/%s attached=%d\r\n",name,ok?1:0);
     OSSafeReleaseNULL(node);
     product->release();
 }

@@ -1,6 +1,6 @@
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
-@@ -2353,2 +2353,42 @@
+@@ -2353,2 +2353,66 @@
  	exitval = p->p_xstat;
 +	/* Only fixed UI/network/auth service labels, wait status, and exit reason codes. No user paths or payloads. */
 +	if (exitval != 0) {
@@ -30,6 +30,30 @@
 +			label = "unixnu-anisetted";
 +		} else if (strcmp(p->p_comm, "unixnu-corefp-he") == 0 || strcmp(p->p_comm, "unixnu-corefp-helper") == 0) {
 +			label = "unixnu-corefp-helper";
++		} else if (strcmp(p->p_comm, "unixnu-sapd") == 0) {
++			label = "unixnu-sapd";
++		} else if (strcmp(p->p_comm, "locationd") == 0) {
++			label = "locationd";
++		} else if (strcmp(p->p_comm, "AppStore") == 0) {
++			label = "AppStore";
++		} else if (strcmp(p->p_comm, "appstored") == 0) {
++			label = "appstored";
++		} else if (strcmp(p->p_comm, "jetpackassetd") == 0) {
++			label = "jetpackassetd";
++		} else if (strcmp(p->p_comm, "amsaccountsd") == 0) {
++			label = "amsaccountsd";
++		} else if (strcmp(p->p_comm, "Music") == 0) {
++			label = "Music";
++		} else if (strcmp(p->p_comm, "audiomxd") == 0) {
++			label = "audiomxd";
++		} else if (strcmp(p->p_comm, "mediaserverd") == 0) {
++			label = "mediaserverd";
++		} else if (strcmp(p->p_comm, "PosterBoard") == 0) {
++			label = "PosterBoard";
++		} else if (strcmp(p->p_comm, "SpringBoard") == 0) {
++			label = "SpringBoard";
++		} else if (strcmp(p->p_comm, "com.apple.WebKi") == 0 || strcmp(p->p_comm, "com.apple.WebKit.GPU") == 0) {
++			label = "WebKit.GPU";
 +		}
 +		if (label) {
 +			if (p->p_exit_reason) {
@@ -67,7 +91,7 @@
  
  bool panic_on_exception_triage = false;
  
-@@ -957,5 +965,42 @@
+@@ -957,5 +965,55 @@
  		/* Note this may consume control flow if it decides the exception is unrecoverable. */
  		maybe_unrecoverable_exception_triage(exception, code);
  	}
@@ -77,7 +101,7 @@
 +		if (ui_bp != NULL) {
 +			static uint32_t ui_exc_logs = 0;
 +			const char *ui_name = proc_best_name(ui_bp);
-+			if (ui_exc_logs < 32 &&
++			if (ui_exc_logs < 64 &&
 +			    (strcmp(ui_name, "Files") == 0 ||
 +			     strcmp(ui_name, "DocumentsApp") == 0 ||
 +			     strcmp(ui_name, "fileproviderd") == 0 ||
@@ -91,7 +115,20 @@
 +			     strcmp(ui_name, "apsd") == 0 ||
 +			     strcmp(ui_name, "unixnu-anisetted") == 0 ||
 +			     strcmp(ui_name, "unixnu-corefp-he") == 0 ||
-+			     strcmp(ui_name, "unixnu-corefp-helper") == 0)) {
++			     strcmp(ui_name, "unixnu-corefp-helper") == 0 ||
++			     strcmp(ui_name, "unixnu-sapd") == 0 ||
++			     strcmp(ui_name, "locationd") == 0 ||
++			     strcmp(ui_name, "AppStore") == 0 ||
++			     strcmp(ui_name, "appstored") == 0 ||
++			     strcmp(ui_name, "jetpackassetd") == 0 ||
++			     strcmp(ui_name, "amsaccountsd") == 0 ||
++			     strcmp(ui_name, "Music") == 0 ||
++			     strcmp(ui_name, "audiomxd") == 0 ||
++			     strcmp(ui_name, "mediaserverd") == 0 ||
++			     strcmp(ui_name, "PosterBoard") == 0 ||
++			     strcmp(ui_name, "SpringBoard") == 0 ||
++			     strcmp(ui_name, "com.apple.WebKi") == 0 ||
++			     strcmp(ui_name, "com.apple.WebKit.GPU") == 0)) {
 +#if __arm64__
 +				arm_saved_state_t *ui_ss = find_user_regs(thread);
 +				if (ui_ss != NULL) {

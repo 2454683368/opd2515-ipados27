@@ -500,6 +500,7 @@ inline bool av1HasSequenceHeader(const uint8_t *p, const uint8_t *end) {
         const bool hasSize = (hdr & 0x02u) != 0u;
         if (hasExt) { if (p >= end) break; ++p; }
         if (obuType == 1u) return true;
+        if (obuType == 3u || obuType == 6u) return false;
         if (!hasSize) break;
         uint64_t sz = 0;
         unsigned shift = 0;
@@ -513,6 +514,27 @@ inline bool av1HasSequenceHeader(const uint8_t *p, const uint8_t *end) {
         p += sz;
     }
     return false;
+}
+
+// If an AV1 sample begins with an OBU_TEMPORAL_DELIMITER (type 2), return its byte length so
+// av1C configOBU can be inserted immediately after it (preserving canonical TU ordering).
+inline uint32_t av1LeadingTdLength(const uint8_t *p, uint32_t size) {
+    if (size < 2u || (p[0] & 0x80u) || ((p[0] >> 3) & 0x0fu) != 2u) return 0;
+    uint32_t off = 1u;
+    if (p[0] & 0x04u) {
+        if (off >= size) return 0;
+        ++off;
+    }
+    if ((p[0] & 0x02u) == 0u) return 0;
+    uint64_t obuSize = 0;
+    bool done = false;
+    for (unsigned k = 0; k < 5 && off < size; ++k) {
+        const uint8_t b = p[off++];
+        obuSize |= uint64_t(b & 0x7fu) << (7u * k);
+        if ((b & 0x80u) == 0u) { done = true; break; }
+    }
+    if (!done || obuSize > uint64_t(size - off)) return 0;
+    return off + uint32_t(obuSize);
 }
 
 // How much of the configuration (`size` bytes: the parameter sets of an avcC or hvcC, the OBUs of an av1C) goes before a sample

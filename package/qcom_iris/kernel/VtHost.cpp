@@ -3576,19 +3576,32 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
     const uint8_t start[4] = {0, 0, 0, 1};
     const bool parametersSent = s->parametersSent;
     const uint32_t prefix = configurationBefore(s->parametersSent, s->codec, sdat.body, sdat.size, s->parameterSetsSize);
-    if (prefix) memcpy(bytes, s->parameterSets, prefix);
-    uint32_t at = prefix;
+    uint32_t bodyOff = 0;
+    uint32_t at = 0;
+    if (prefix) {
+        const uint32_t tdLen = (s->codec == cc("av01")) ? av1LeadingTdLength(sdat.body, sdat.size) : 0;
+        if (tdLen && tdLen <= capacity) {
+            memcpy(bytes, sdat.body, tdLen);
+            at = tdLen;
+            bodyOff = tdLen;
+        }
+        if (at + prefix <= capacity) {
+            memcpy(bytes + at, s->parameterSets, prefix);
+            at += prefix;
+        }
+    }
     s->parametersSent = true;
-    const uint8_t *p = sdat.body, *end = sdat.body + sdat.size;
+    const uint8_t *p = sdat.body + bodyOff, *end = sdat.body + sdat.size;
     // The temporal layer of the frame's first VCL NAL unit (HEVC types 0-31; nuh_temporal_id_plus1 the low 3 bits of byte 2).
     uint8_t tid = 0;
     if (rawBitstreamSession(s)) {
         /* AV1 (OBU) and VP9 (uncompressed/compressed frame) are passed verbatim without Annex B start codes! */
-        if (at + sdat.size <= capacity) {
-            memcpy(bytes + at, sdat.body, sdat.size);
-            at += sdat.size;
+        const uint32_t rem = sdat.size - bodyOff;
+        if (at + rem <= capacity) {
+            memcpy(bytes + at, sdat.body + bodyOff, rem);
+            at += rem;
         } else {
-            failed(7, int32_t(sdat.size));
+            failed(7, int32_t(rem));
         }
     } else {
         bool vcl = !hevcSession(s);
