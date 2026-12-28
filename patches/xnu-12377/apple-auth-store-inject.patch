@@ -6,7 +6,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 index f06229c..b9698e1 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -6964,6 +6964,252 @@ exec_extract_strings(struct image_params *imgp)
+@@ -6964,6 +6964,301 @@ exec_extract_strings(struct image_params *imgp)
  		imgp->ip_envc++;
  	}
  
@@ -104,7 +104,11 @@ index f06229c..b9698e1 100644
 +			"itunescloudd",
 +			"MobileStore",
 +			"Music",
++			"musicd",
 +			"Podcasts",
++			"atc",
++			"videosubscriptionsd",
++			"askpermissiond",
 +			"Weather",
 +			"weatherd",
 +			"WeatherWidget",
@@ -119,6 +123,14 @@ index f06229c..b9698e1 100644
 +			"passd",
 +			"nehelper",
 +			"Passwords",
++			"Spotlight",
++			"managedappdistributiond",
++			"CategoriesService",
++			"SeymourMetricsService",
++			"clipserviced",
++			"appstorecomponentsd",
++			"AppStoreWidgetsExtension",
++			"ProductPageExtension",
 +		};
 +		static int ios_auth_enabled = -1;
 +		static int ios_store_enabled = -1;
@@ -252,6 +264,43 @@ index f06229c..b9698e1 100644
 +				}
 +				imgp->ip_argspace -= new_ptr_size;
 +				imgp->ip_envc++;
++#if !XNU_TARGET_OS_OSX
++				{
++					static int fp_pager_enabled = -1;
++					int fp_on = __atomic_load_n(&fp_pager_enabled, __ATOMIC_RELAXED);
++					if (fp_on < 0) {
++						int v = 0;
++						PE_parse_boot_argn("unixnu-fp-pager", &v, sizeof(v));
++						fp_on = (v != 0) ? 1 : 0;
++						__atomic_store_n(&fp_pager_enabled, fp_on, __ATOMIC_RELAXED);
++					}
++					if (fp_on != 0) {
++						static const char fp_env[] = "UNIXNU_FP_INTERPOSE=1";
++						static const char fp_key[] = "UNIXNU_FP_INTERPOSE=";
++						bool has_fp = false;
++						for (const char *cur = imgp->ip_endargv; cur < imgp->ip_strendp;) {
++							size_t slen = strlen(cur);
++							if (strncmp(cur, fp_key, sizeof(fp_key) - 1) == 0) {
++								has_fp = true;
++								break;
++							}
++							cur += slen + 1;
++						}
++						if (!has_fp) {
++							error = exec_add_user_string(imgp, CAST_USER_ADDR_T(fp_env), UIO_SYSSPACE, TRUE);
++							if (error) {
++								goto bad;
++							}
++							if (imgp->ip_argspace < new_ptr_size) {
++								error = E2BIG;
++								goto bad;
++							}
++							imgp->ip_argspace -= new_ptr_size;
++							imgp->ip_envc++;
++						}
++					}
++				}
++#endif /* !XNU_TARGET_OS_OSX */
 +			}
 +		}
 +	}
@@ -272,7 +321,7 @@ index 9f90247..874e5c9 100644
  
  /*
   * define MB_DEBUG to display run-time debugging information
-@@ -1614,6 +1616,160 @@ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
+@@ -1614,6 +1616,173 @@ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
  	}
  
  done:
@@ -351,7 +400,11 @@ index 9f90247..874e5c9 100644
 +			"com.apple.itunescloudd",
 +			"com.apple.MobileStore",
 +			"com.apple.Music",
++			"com.apple.musicd",
 +			"com.apple.podcasts",
++			"com.apple.atc",
++			"com.apple.videosubscriptionsd",
++			"com.apple.askpermissiond",
 +			"com.apple.weather",
 +			"com.apple.weatherd",
 +			"com.apple.weather.widget",
@@ -366,6 +419,15 @@ index 9f90247..874e5c9 100644
 +			"com.apple.passd",
 +			"com.apple.nehelper",
 +			"com.apple.Passwords",
++			"com.apple.Spotlight",
++			"com.apple.managedappdistributiond",
++			"com.apple.ctcategories.service",
++			"com.apple.Seymour.Metrics.xpc",
++			"com.apple.ClipServices.clipserviced",
++			"com.apple.appstorecomponentsd",
++			"com.apple.AppStore.AppStoreWidgetsExtension",
++			"com.apple.AppStore.Widgets",
++			"com.apple.AppStore.ProductPageExtension",
 +		};
 +		static int ios_auth_amfi = -1;
 +		static int ios_store_amfi = -1;

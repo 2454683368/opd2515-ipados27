@@ -2,11 +2,16 @@
 // Default-off original HID observation; a separate explicit gate starts an
 // owned offline input source. No entitlement or original provider is replaced.
 #include <IOKit/IOService.h>
+#include <IOKit/IOCatalogue.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
+#include <libkern/c++/OSArray.h>
+#include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/c++/OSSymbol.h>
 #include <libkern/c++/OSIterator.h>
 #include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSString.h>
 #include <libkern/c++/OSKext.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
@@ -14,9 +19,10 @@
 #include <mach/mach_time.h>
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void native_hid_static_init(void) __asm__("__GLOBAL__sub_I_NativeHidInput.cpp");
+extern "C" void opd2515_spu_client_static_init(void) __asm__("__GLOBAL__sub_I_Opd2515SpuClient.cpp");
 extern "C" IOService *native_hid_input_allocate(void);
 extern "C" IOService *native_hid_touch_allocate(void);
-extern "C" IOService *native_hid_sensor_allocate(void);
+extern "C" IOService *native_hid_sensor_kind_allocate(unsigned kind);
 extern "C" IOService *native_hid_power_key_allocate(void);
 extern "C" void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 extern "C" {
@@ -198,6 +204,88 @@ void native_hid_input_observed(unsigned event,int result) {
         native_touch_report_count=n+1;
     }
 }
+static OSDictionary *makeSensorPersonality(const char *product,uint32_t page,uint32_t usage) {
+    OSDictionary *dict=OSDictionary::withCapacity(9);
+    OSString *ioClass=OSString::withCString("IOHIDEventDriver");
+    OSString *provider=OSString::withCString("IOHIDInterface");
+    OSString *bundle=OSString::withCString("com.apple.iokit.IOHIDFamily");
+    OSNumber *score=OSNumber::withNumber(6000ULL,32);
+    OSDictionary *propMatch=OSDictionary::withCapacity(1);
+    OSString *prodStr=OSString::withCString(product);
+    OSArray *pairs=OSArray::withCapacity(1);
+    OSDictionary *pair=OSDictionary::withCapacity(2);
+    OSNumber *pageNum=OSNumber::withNumber(page,32);
+    OSNumber *usageNum=OSNumber::withNumber(usage,32);
+    bool ok=dict && ioClass && provider && bundle && score && propMatch && prodStr && pairs && pair && pageNum && usageNum;
+    if(ok) {
+        propMatch->setObject("Product",prodStr);
+        pair->setObject("DeviceUsagePage",pageNum);
+        pair->setObject("DeviceUsage",usageNum);
+        pairs->setObject(pair);
+        dict->setObject("IOClass",ioClass);
+        dict->setObject("IOProviderClass",provider);
+        dict->setObject("CFBundleIdentifier",bundle);
+        dict->setObject("IOProbeScore",score);
+        dict->setObject("IOPropertyMatch",propMatch);
+        dict->setObject("DeviceUsagePairs",pairs);
+        dict->setObject("PrimaryUsagePage",pageNum);
+        dict->setObject("PrimaryUsage",usageNum);
+        dict->setObject("Built-In",kOSBooleanTrue);
+    } else {
+        OSSafeReleaseNULL(dict);
+    }
+    OSSafeReleaseNULL(usageNum);
+    OSSafeReleaseNULL(pageNum);
+    OSSafeReleaseNULL(pair);
+    OSSafeReleaseNULL(pairs);
+    OSSafeReleaseNULL(prodStr);
+    OSSafeReleaseNULL(propMatch);
+    OSSafeReleaseNULL(score);
+    OSSafeReleaseNULL(bundle);
+    OSSafeReleaseNULL(provider);
+    OSSafeReleaseNULL(ioClass);
+    return dict;
+}
+static void addSensorPersonalities(void) {
+    struct Spec { const char *product; uint32_t page; uint32_t usage; };
+    static const Spec kSpecs[3]={
+        {"Opd2515 Accelerometer", 0xff00u, 0x03u},
+        {"Opd2515 Gyroscope",     0xff00u, 0x09u},
+        {"Opd2515 Orientation",   0x0020u, 0x8au},
+    };
+    OSArray *arr=OSArray::withCapacity(3);
+    if(!arr)return;
+    for(unsigned i=0;i<3u;++i) {
+        if(OSDictionary *d=makeSensorPersonality(kSpecs[i].product,kSpecs[i].page,kSpecs[i].usage)) {
+            arr->setObject(d);
+            d->release();
+        }
+    }
+    const bool added=gIOCatalogue && arr->getCount()==3u && gIOCatalogue->addDrivers(arr,true);
+    sm8845_usbcon_printf("[hid] sensor personalities=%u added=%d\r\n",arr->getCount(),added?1:0);
+    arr->release();
+}
+static void publishSensorDtNode(const char *name,uint32_t usage) {
+    if(!name || !name[0])return;
+    IORegistryEntry *product=IORegistryEntry::fromPath("/product",gIODTPlane);
+    if(!product)return;
+    if(IORegistryEntry *existing=product->childFromPath(name,gIODTPlane)) {
+        existing->release();
+        product->release();
+        return;
+    }
+    IORegistryEntry *node=OSTypeAlloc(IORegistryEntry);
+    if(node && node->init()) {
+        node->setName(name,gIODTPlane);
+        node->setProperty("device_type",name);
+        uint32_t usagePage=0xff00u;
+        node->setProperty("device-usage-page",&usagePage,sizeof(usagePage));
+        node->setProperty("device-usage",&usage,sizeof(usage));
+        (void)node->attachToParent(product,gIODTPlane);
+    }
+    OSSafeReleaseNULL(node);
+    product->release();
+}
 __attribute__((noinline)) void native_hid_checkpoint(void) { __asm__ volatile("" ::: "memory"); }
 void native_hid_input_probe(void) {
     unsigned enabled=0;
@@ -224,7 +312,9 @@ void native_hid_input_probe(void) {
         if(resource && sendHome==1 && native_hid_class_sizes[4]==208) {
             void *handle=OSMetaClass::preModLoad(g_kernel_kmod_info.name);
             if(handle) {
-                native_hid_static_init();native_hid_input_meta_status=OSMetaClass::postModLoad(handle);
+                native_hid_static_init();
+                opd2515_spu_client_static_init();
+                native_hid_input_meta_status=OSMetaClass::postModLoad(handle);
                 if(!native_hid_input_meta_status) {
                     IOService *device=native_hid_input_allocate();
                     native_hid_input_object=(uintptr_t)device;
@@ -244,7 +334,7 @@ void native_hid_input_probe(void) {
                     PE_parse_boot_argn("touch-split",&split,sizeof(split));
                     bool powerKeyStarted=false;
                     bool touchStarted=false;
-                    bool sensorStarted=false;
+                    unsigned sensorsStarted=0u;
                     if(started) {
                         // Dedicated Consumer Control (0x0C/0x01) device for Power/Volume buttons (bypasses DriverKit swallowing).
                         IOService *powerKey=native_hid_power_key_allocate();
@@ -265,12 +355,17 @@ void native_hid_input_probe(void) {
                         if(kernel_thread_start(digitizerPairGuard,device,&guard)==KERN_SUCCESS)thread_deallocate(guard);
                     }
                     if(started) {
-                        // Dedicated motion-sensor IOHIDDevice (PrimaryUsagePage=0x20, PrimaryUsage=0x73, never overwritten by digitizerPairGuard).
-                        IOService *sensor=native_hid_sensor_allocate();
-                        sensorStarted=sensor && sensor->metaCast("IOHIDDevice") && sensor->init() && sensor->attach(resource) && sensor->start(resource);
-                        if(!sensorStarted && sensor){sensor->detach(resource);OSSafeReleaseNULL(sensor);}
-                        sm8845_usbcon_printf("[hid] devices started: main=1 pwrKey=%d touchSplit=%u touch=%d sensor=%d\r\n",
-                            powerKeyStarted?1:0,split,touchStarted?1:0,sensorStarted?1:0);
+                        addSensorPersonalities();
+                        publishSensorDtNode("accel",3u);
+                        publishSensorDtNode("gyro",9u);
+                        for(unsigned kind=1u;kind<=3u;++kind) {
+                            IOService *sensor=native_hid_sensor_kind_allocate(kind);
+                            bool ok=sensor && sensor->metaCast("IOHIDDevice") && sensor->init() && sensor->attach(resource) && sensor->start(resource);
+                            if(ok)++sensorsStarted;
+                            else if(sensor){sensor->detach(resource);OSSafeReleaseNULL(sensor);}
+                        }
+                        sm8845_usbcon_printf("[hid] devices started: main=1 pwrKey=%d touchSplit=%u touch=%d sensors=%u/3\r\n",
+                            powerKeyStarted?1:0,split,touchStarted?1:0,sensorsStarted);
                     }
                     // The offline devices live for this bounded boot. Its
                     // service attachment and timer remain genuine live objects.

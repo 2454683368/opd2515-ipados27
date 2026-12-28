@@ -20,6 +20,7 @@ uint32_t opd2515_sensors_get_cb_fsr(void);
 void     opd2515_sensors_get_health(uint8_t *out_ipcrtr_up, uint8_t *out_accel_active,
                                     uint8_t *out_sleeping, uint32_t *out_accel_samples,
                                     uint64_t *out_last_sample_ms, uint32_t *out_resume_drops);
+int      opd2515_sensors_get_gyro(int32_t outGyroMradS[3]);
 
 // Non-blocking ADSP QMI SSCTL (svc 0x002b) lifecycle notification hooks for Opd2515Rproc
 // (allows rprocThread to notify ADSP of peer SSR without blocking its own event loop).

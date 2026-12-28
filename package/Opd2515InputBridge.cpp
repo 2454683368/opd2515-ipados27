@@ -82,6 +82,7 @@ void opd2515_buttons_set_display_rotation(uint32_t rot, int dynamicVol);
 int  opd2515_sensors_get_telemetry(int32_t outAccelMmS2[3], int8_t *outOrient,
                                    uint8_t *outAlsOn, int32_t *outAlsLux,
                                    uint8_t *outHallOn, uint8_t *outHallClosed);
+int  opd2515_sensors_get_gyro(int32_t outGyroMradS[3]);
 void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
 volatile uint64_t opd2515_ui_touch_abs, opd2515_ui_hid_abs;
 void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
@@ -97,6 +98,12 @@ void *volatile gNativeButtonsCtx = nullptr;
 
 void (*volatile gNativeAccelSink)(void *, int16_t, int16_t, int16_t, int32_t) = nullptr;
 void *volatile gNativeAccelCtx = nullptr;
+void (*volatile gAccel32Sink)(void *, int32_t, int32_t, int32_t) = nullptr;
+void *volatile gAccel32Ctx = nullptr;
+void (*volatile gGyro32Sink)(void *, int32_t, int32_t, int32_t) = nullptr;
+void *volatile gGyro32Ctx = nullptr;
+void (*volatile gOrientSink)(void *, int32_t) = nullptr;
+void *volatile gOrientCtx = nullptr;
 volatile uint32_t gAccelInFlight = 0u;
 
 volatile uint32_t gStylusActive = 0;
@@ -670,6 +677,45 @@ void native_accel_set_sink(void (*sink)(void *, int16_t, int16_t, int16_t, int32
     __atomic_store_n(&gNativeAccelSink, sink, __ATOMIC_RELEASE);
 }
 
+void opd2515_accel32_set_sink(void (*sink)(void *, int32_t, int32_t, int32_t), void *ctx) {
+    if (!sink) {
+        __atomic_store_n(&gAccel32Sink, nullptr, __ATOMIC_RELEASE);
+        for (uint32_t ms = 0u; ms < 200u && __atomic_load_n(&gAccelInFlight, __ATOMIC_ACQUIRE) != 0u; ++ms) {
+            IOSleep(1);
+        }
+        gAccel32Ctx = nullptr;
+        return;
+    }
+    gAccel32Ctx = ctx;
+    __atomic_store_n(&gAccel32Sink, sink, __ATOMIC_RELEASE);
+}
+
+void opd2515_gyro32_set_sink(void (*sink)(void *, int32_t, int32_t, int32_t), void *ctx) {
+    if (!sink) {
+        __atomic_store_n(&gGyro32Sink, nullptr, __ATOMIC_RELEASE);
+        for (uint32_t ms = 0u; ms < 200u && __atomic_load_n(&gAccelInFlight, __ATOMIC_ACQUIRE) != 0u; ++ms) {
+            IOSleep(1);
+        }
+        gGyro32Ctx = nullptr;
+        return;
+    }
+    gGyro32Ctx = ctx;
+    __atomic_store_n(&gGyro32Sink, sink, __ATOMIC_RELEASE);
+}
+
+void opd2515_orient_set_sink(void (*sink)(void *, int32_t), void *ctx) {
+    if (!sink) {
+        __atomic_store_n(&gOrientSink, nullptr, __ATOMIC_RELEASE);
+        for (uint32_t ms = 0u; ms < 200u && __atomic_load_n(&gAccelInFlight, __ATOMIC_ACQUIRE) != 0u; ++ms) {
+            IOSleep(1);
+        }
+        gOrientCtx = nullptr;
+        return;
+    }
+    gOrientCtx = ctx;
+    __atomic_store_n(&gOrientSink, sink, __ATOMIC_RELEASE);
+}
+
 int opd2515_buttons_is_screen_off(void) {
     return __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) ? 1 : 0;
 }
@@ -786,29 +832,60 @@ static int16_t clampI16(int32_t v) {
 }
 
 static void sensorHidBridgeThread(void *, wait_result_t) {
+    static constexpr int32_t kOpdToAppleOrient[4] = {
+        1, // 0: Portrait -> UIDeviceOrientationPortrait
+        4, // 1: Landscape Right -> UIDeviceOrientationLandscapeRight
+        2, // 2: Portrait Upside Down -> UIDeviceOrientationPortraitUpsideDown
+        3, // 3: Landscape Left -> UIDeviceOrientationLandscapeLeft
+    };
     int32_t lastOrient = -1;
+    int32_t lastSentOrient = -1;
     for (;;) {
         if (opd2515_buttons_is_screen_off()) {
             IOSleep(500);
             continue;
         }
         int32_t accelMmS2[3] = {0, 0, 0};
+        int32_t gyroMradS[3] = {0, 0, 0};
         int8_t orient = -1;
-        if (opd2515_sensors_get_telemetry(accelMmS2, &orient, nullptr, nullptr, nullptr, nullptr) != 0) {
+        const int hasTel = opd2515_sensors_get_telemetry(accelMmS2, &orient, nullptr, nullptr, nullptr, nullptr);
+        const int hasGyro = opd2515_sensors_get_gyro(gyroMradS);
+        if (hasTel != 0 || hasGyro != 0) {
             if (orient >= 0 && orient <= 3 && static_cast<int32_t>(orient) != lastOrient) {
                 lastOrient = static_cast<int32_t>(orient);
                 opd2515_buttons_set_display_rotation(static_cast<uint32_t>(orient), -1);
                 sm8845_usbcon_printf("[hid-sns] bridge orient -> %d\r\n", static_cast<int>(orient));
             }
             __atomic_fetch_add(&gAccelInFlight, 1u, __ATOMIC_ACQ_REL);
-            if (auto sink = __atomic_load_n(&gNativeAccelSink, __ATOMIC_ACQUIRE)) {
-                void *ctx = gNativeAccelCtx;
-                // Convert mm/s^2 (9806 = 1.0g) -> milli-g (1000 = 1.0g).
-                // Map OPD2515 portrait sensor frame (+Y up, +X right) to Apple iPadOS accel convention (-Y down, +X right).
-                const int16_t gx = clampI16(static_cast<int32_t>((static_cast<int64_t>(accelMmS2[0]) * 1000LL) / 9806LL));
-                const int16_t gy = clampI16(static_cast<int32_t>((-static_cast<int64_t>(accelMmS2[1]) * 1000LL) / 9806LL));
-                const int16_t gz = clampI16(static_cast<int32_t>((static_cast<int64_t>(accelMmS2[2]) * 1000LL) / 9806LL));
-                sink(ctx, gx, gy, gz, static_cast<int32_t>(orient));
+            if (hasTel != 0) {
+                if (auto sink32 = __atomic_load_n(&gAccel32Sink, __ATOMIC_ACQUIRE)) {
+                    // Convert mm/s^2 (9806 = 1.0g) -> Apple 10^-4 g convention (all 3 axes negated:
+                    // portrait upright = (0, -10000, 0), face-up = (0, 0, -10000)).
+                    const int32_t ax = static_cast<int32_t>((-static_cast<int64_t>(accelMmS2[0]) * 10000LL) / 9806LL);
+                    const int32_t ay = static_cast<int32_t>((-static_cast<int64_t>(accelMmS2[1]) * 10000LL) / 9806LL);
+                    const int32_t az = static_cast<int32_t>((-static_cast<int64_t>(accelMmS2[2]) * 10000LL) / 9806LL);
+                    sink32(gAccel32Ctx, ax, ay, az);
+                }
+                if (auto sink = __atomic_load_n(&gNativeAccelSink, __ATOMIC_ACQUIRE)) {
+                    void *ctx = gNativeAccelCtx;
+                    const int16_t gx = clampI16(static_cast<int32_t>((static_cast<int64_t>(accelMmS2[0]) * 1000LL) / 9806LL));
+                    const int16_t gy = clampI16(static_cast<int32_t>((-static_cast<int64_t>(accelMmS2[1]) * 1000LL) / 9806LL));
+                    const int16_t gz = clampI16(static_cast<int32_t>((static_cast<int64_t>(accelMmS2[2]) * 1000LL) / 9806LL));
+                    sink(ctx, gx, gy, gz, static_cast<int32_t>(orient));
+                }
+            }
+            if (auto gsink = __atomic_load_n(&gGyro32Sink, __ATOMIC_ACQUIRE)) {
+                // Convert mrad/s -> 10^-4 rad/s (send zeroes before first sample so locationd sees live gyro).
+                const int32_t wx = hasGyro != 0 ? (gyroMradS[0] * 10) : 0;
+                const int32_t wy = hasGyro != 0 ? (gyroMradS[1] * 10) : 0;
+                const int32_t wz = hasGyro != 0 ? (gyroMradS[2] * 10) : 0;
+                gsink(gGyro32Ctx, wx, wy, wz);
+            }
+            if (orient >= 0 && orient <= 3 && static_cast<int32_t>(orient) != lastSentOrient) {
+                if (auto osink = __atomic_load_n(&gOrientSink, __ATOMIC_ACQUIRE)) {
+                    osink(gOrientCtx, kOpdToAppleOrient[orient]);
+                    lastSentOrient = static_cast<int32_t>(orient);
+                }
             }
             __atomic_fetch_sub(&gAccelInFlight, 1u, __ATOMIC_ACQ_REL);
         }

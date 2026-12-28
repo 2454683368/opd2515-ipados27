@@ -51,11 +51,11 @@ static const char lite_jobs[]=
 // Keeps identityservicesd, adid, amsengagementd, icloud, and maild alive while still disabling CPU-hog telemetry,
 // Siri indexing, and SEP-only fairplayd.A2 (which AppleAuthStore requires disabled).
 static const char auth_lite_jobs[]=
- "com.apple.locationd,com.apple.CommCenter,"
+ "com.apple.CommCenter,"
  "com.apple.photoanalysisd,com.apple.mediaanalysisd,com.apple.mediastream.mstreamd,"
  "com.apple.findmy.findmybeaconingd,com.apple.financed,com.apple.softwareupdateservicesd,"
  "com.apple.ndoagent,com.apple.biomesyncd,com.apple.eyereliefd,"
- "com.apple.fairplayd.A2,com.apple.mobile.obliteration,com.apple.coreduetd,"
+ "com.apple.fairplayd.A2,com.apple.fairplayd.H2,com.apple.lskdd,com.apple.mobile.obliteration,com.apple.coreduetd,"
  "com.apple.aonsensed,com.apple.seputil,"
  "com.apple.PerfPowerServices,com.apple.PerfPowerServicesExtended,com.apple.perfpowermetricd,com.apple.siriinferenced,"
  "com.apple.siriknowledged,com.apple.siriactionsd,com.apple.duetexpertd,com.apple.modelcatalogd";
@@ -96,8 +96,8 @@ char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 uefi-watchd
     " offline-hid-input=1 offline-hid-home=1 touchprobe=2 touchspi=20 touch-hid=1 opd-dynvol=1"
     " dpu-hw-vblank=1 opd-dispidle=1 opd-quiet=1 opd-gpu-restart=1"
     " bluetooth=1 audio=5 vt-paravirt=1 opd-stage7=2 opd-fastchg=61"
-    " ios-auth-compat=1 ios-store-compat=1 music-bridge=1"
-    " vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd,appleaccountd,accountsd,Preferences,cdpd,cloudd,apsd,identityservicesd,mobileactivationd,familycircled,passd,ind,Setup,PurpleBuddy,AppStore,appstored,itunesstored,amsaccountsd,amsengagementd,bluetoothd,BlueTool,sharingd,rapportd,wifip2pd"
+    " ios-auth-compat=1 ios-store-compat=1 music-bridge=1 unixnu-fp-pager=1"
+    " vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd,absd,appleaccountd,accountsd,Preferences,cdpd,cloudd,apsd,identityservicesd,mobileactivationd,familycircled,passd,ind,Setup,PurpleBuddy,AppStore,appstored,itunesstored,itunescloudd,storekitd,amsaccountsd,amsengagementd,jetpackassetd,promotedcontentd,adprivacyd,appstorecomponentsd,clipserviced,managedappdistributiond,Music,musicd,corebrightnessd,ControlCenter,backboardd,audiomxd,mediaplaybackd,mediaserverd,AudioConverterService,Weather,weatherd,WeatherWidget,bluetoothd,BlueTool,sharingd,rapportd,wifip2pd"
 #endif
     ;
 static char policy[2048],jobs[200],enable_jobs[200];

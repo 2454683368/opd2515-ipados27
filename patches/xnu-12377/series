@@ -43,6 +43,7 @@ macos-vmm-present-proc-filter.patch
 opd2515-audio-addon-mount.patch
 opd2515-auth-music-runtime-mount.patch
 apple-auth-store-inject.patch
+opd2515-locationd-state-deadlock.patch
 csops-entitlements-teamid.patch
 vm-apple-protect-decrypt-err.patch
 opd2515-high-memory-zone-va.patch
@@ -50,3 +51,4 @@ opd2515-ui-exit-status.patch
 opd2515-bindfs-vget-and-stable-id.patch
 0026-upstream-native-non-cprotect-compat.patch
 opd2515-ca-async.patch
+opd2515-jetpack-cache-sandbox.patch

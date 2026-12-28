@@ -283,6 +283,7 @@ struct SensorState {
     volatile int32_t  fakeOrient;    // -1 off, or 0..3
     volatile uint32_t sleeping;
     bool wasAccelActiveBeforeSleep;
+    bool wasGyroActiveBeforeSleep;
     bool wasDoActiveBeforeSleep;
     bool wasLightActiveBeforeSleep;
 
@@ -1995,8 +1996,9 @@ static void snsStartDefault(uint32_t hz) {
         snsProbeAllSuids();
     }
     gSns->snsAccelHz = (hz >= 1u && hz <= 50u) ? hz : 10u;
-    bool okDo  = snsSetStream(kKindDevOrient, true, 0u);
-    bool okAcc = snsSetStream(kKindAccel, true, gSns->snsAccelHz);
+    bool okDo   = snsSetStream(kKindDevOrient, true, 0u);
+    bool okAcc  = snsSetStream(kKindAccel, true, gSns->snsAccelHz);
+    bool okGyro = snsSetStream(kKindGyro, true, gSns->snsAccelHz);
     int alsKind = -1;
     if (gSns->slots[kKindLight].found)           alsKind = kKindLight;
     else if (gSns->slots[kKindPadWiseRgb].found) alsKind = kKindPadWiseRgb;
@@ -2004,8 +2006,8 @@ static void snsStartDefault(uint32_t hz) {
     gSns->activeAlsKind = alsKind;
     bool okAls = (alsKind >= 0) ? snsSetStream(static_cast<uint32_t>(alsKind), true, 0u) : false;
     bool okHall = snsSetStream(kKindHall, true, 0u);
-    sm8845_usbcon_printf("[sns] start(%u Hz): device_orient=%d accel=%d als=%d(%s) hall=%d\r\n",
-                         gSns->snsAccelHz, okDo ? 1 : 0, okAcc ? 1 : 0, okAls ? 1 : 0,
+    sm8845_usbcon_printf("[sns] start(%u Hz): device_orient=%d accel=%d gyro=%d als=%d(%s) hall=%d\r\n",
+                         gSns->snsAccelHz, okDo ? 1 : 0, okAcc ? 1 : 0, okGyro ? 1 : 0, okAls ? 1 : 0,
                          alsKind >= 0 ? kKindNames[alsKind] : "none", okHall ? 1 : 0);
 }
 
@@ -2288,14 +2290,17 @@ extern "C" void opd2515_sensors_set_sleep(int sleeping) {
     if (sleeping) {
         if (__atomic_exchange_n(&gSns->sleeping, 1u, __ATOMIC_ACQ_REL) == 0u) {
             gSns->wasAccelActiveBeforeSleep = gSns->slots[kKindAccel].active;
+            gSns->wasGyroActiveBeforeSleep  = gSns->slots[kKindGyro].active;
             gSns->wasDoActiveBeforeSleep    = gSns->slots[kKindDevOrient].active;
             gSns->wasLightActiveBeforeSleep = (gSns->activeAlsKind >= 0 && gSns->slots[gSns->activeAlsKind].active);
             if (gSns->wasAccelActiveBeforeSleep) (void)snsSetStream(kKindAccel, false, 0u);
+            if (gSns->wasGyroActiveBeforeSleep)  (void)snsSetStream(kKindGyro, false, 0u);
             if (gSns->wasDoActiveBeforeSleep)    (void)snsSetStream(kKindDevOrient, false, 0u);
             if (gSns->wasLightActiveBeforeSleep) (void)snsSetStream(static_cast<uint32_t>(gSns->activeAlsKind), false, 0u);
             // NOTE: kKindHall stays ACTIVE during sleep so opening the magnetic cover wakes the screen!
-            sm8845_usbcon_printf("[sns] sleep: paused streams (accel=%u do=%u als=%u; hall kept ACTIVE)\r\n",
+            sm8845_usbcon_printf("[sns] sleep: paused streams (accel=%u gyro=%u do=%u als=%u; hall kept ACTIVE)\r\n",
                                  gSns->wasAccelActiveBeforeSleep ? 1u : 0u,
+                                 gSns->wasGyroActiveBeforeSleep ? 1u : 0u,
                                  gSns->wasDoActiveBeforeSleep ? 1u : 0u,
                                  gSns->wasLightActiveBeforeSleep ? 1u : 0u);
         }
@@ -2303,11 +2308,13 @@ extern "C" void opd2515_sensors_set_sleep(int sleeping) {
         if (__atomic_exchange_n(&gSns->sleeping, 0u, __ATOMIC_ACQ_REL) == 1u) {
             if (gSns->wasDoActiveBeforeSleep)    (void)snsSetStream(kKindDevOrient, true, 0u);
             if (gSns->wasAccelActiveBeforeSleep) (void)snsSetStream(kKindAccel, true, gSns->snsAccelHz);
+            if (gSns->wasGyroActiveBeforeSleep)  (void)snsSetStream(kKindGyro, true, gSns->snsAccelHz);
             if (gSns->wasLightActiveBeforeSleep && gSns->activeAlsKind >= 0) {
                 (void)snsSetStream(static_cast<uint32_t>(gSns->activeAlsKind), true, 0u);
             }
-            sm8845_usbcon_printf("[sns] wake: resumed streams (accel=%u do=%u als=%u)\r\n",
+            sm8845_usbcon_printf("[sns] wake: resumed streams (accel=%u gyro=%u do=%u als=%u)\r\n",
                                  gSns->wasAccelActiveBeforeSleep ? 1u : 0u,
+                                 gSns->wasGyroActiveBeforeSleep ? 1u : 0u,
                                  gSns->wasDoActiveBeforeSleep ? 1u : 0u,
                                  gSns->wasLightActiveBeforeSleep ? 1u : 0u);
         }
@@ -2429,6 +2436,19 @@ extern "C" int opd2515_sensors_get_telemetry(int32_t outAccelMmS2[3],
     if (outHallOn) *outHallOn = gSns->hallState.enabled ? 1u : 0u;
     if (outHallClosed) *outHallClosed = (gSns->hallState.initialized && gSns->hallState.closed) ? 1u : 0u;
     return 1;
+}
+
+extern "C" int opd2515_sensors_get_gyro(int32_t outGyroMradS[3]) {
+    if (!gSns || !outGyroMradS) return 0;
+    const SnsSlot &gyr = gSns->slots[kKindGyro];
+    if (gyr.lastValCount >= 3u) {
+        outGyroMradS[0] = gyr.lastVals[0];
+        outGyroMradS[1] = gyr.lastVals[1];
+        outGyroMradS[2] = gyr.lastVals[2];
+        return 1;
+    }
+    outGyroMradS[0] = outGyroMradS[1] = outGyroMradS[2] = 0;
+    return 0;
 }
 
 extern "C" int opd2515_sensors_set_als_enable(int enable) {

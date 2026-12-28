@@ -354,7 +354,7 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
  	proc_selfname(name, sizeof(name));
  	for (const char * at = list->getCStringNoCopy(); *at;) {
  		size_t length = 0;
-@@ -4407,6 +4411,14 @@ native_sandbox_grant(IOService * service)
+@@ -4407,6 +4411,28 @@ native_sandbox_grant(IOService * service)
  	return false;
  }
  
@@ -363,13 +363,27 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
 +native_adreno_connect_granted(io_object_t obj)
 +{
 +	IOUserClient * client = OSDynamicCast(IOUserClient, (OSObject *) obj);
-+	return client && 0 == strcmp(client->getMetaClass()->getClassName(), "AGXDeviceUserClient");
++	if (!client) {
++		return FALSE;
++	}
++	const char * name = client->getMetaClass()->getClassName();
++	return 0 == strcmp(name, "AGXDeviceUserClient") ||
++	    0 == strcmp(name, "Opd2515SpuClient") ||
++	    0 == strcmp(name, "IO80211APIUserClient");
++}
++
++extern "C" boolean_t native_vt_connect_granted(io_object_t obj);
++extern "C" boolean_t
++native_vt_connect_granted(io_object_t obj)
++{
++	IOUserClient * client = OSDynamicCast(IOUserClient, (OSObject *) obj);
++	return client && 0 == strcmp(client->getMetaClass()->getClassName(), "AppleVideoToolboxParavirtualizationUserClient");
 +}
 +
  kern_return_t
  is_io_service_open_extended(
  	io_object_t _service,
-@@ -6925,7 +6937,8 @@ native_mobile_graphics_client_probe(void)
+@@ -6925,7 +6951,8 @@ native_mobile_graphics_client_probe(void)
  		native_mobile_graphics_client_meta = (uintptr_t)client->getMetaClass();
  		native_mobile_graphics_client_size = client->getMetaClass()->getClassSize();
  		native_mobile_graphics_client_init = client->init();
@@ -478,25 +492,28 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
 diff --git a/osfmk/device/iokit_rpc.c b/osfmk/device/iokit_rpc.c
 --- a/osfmk/device/iokit_rpc.c
 +++ b/osfmk/device/iokit_rpc.c
-@@ -125,6 +125,25 @@ iokit_lookup_connect_port(ipc_port_t port)
+@@ -125,6 +125,28 @@ iokit_lookup_connect_port(ipc_port_t port)
  	return iokit_lookup_io_object(port, IKOT_IOKIT_CONNECT);
  }
  
-+/* io_connect_map_memory_into_task (2863) and io_connect_unmap_memory_from_task (2864) on the native GPU driver's user client:
-+ * allowed past the sandbox's kobject filter (ipc_kobject_server_internal). Any other routine or object: false. */
++/* io_connect_map_memory_into_task (2863) and io_connect_unmap_memory_from_task (2864) on the native GPU/SPU/Wi-Fi user clients,
++ * and all kobject routines on VideoToolbox's paravirtualized codec user client: allowed past the sandbox's kobject filter
++ * (ipc_kobject_server_internal). Any other routine or object: false. */
 +extern boolean_t native_adreno_connect_granted(io_object_t obj);
++extern boolean_t native_vt_connect_granted(io_object_t obj);
 +boolean_t native_kobj_map_grant(ipc_port_t port, mach_msg_id_t msgh_id);
 +boolean_t
 +native_kobj_map_grant(ipc_port_t port, mach_msg_id_t msgh_id)
 +{
-+	if ((msgh_id != 2863 && msgh_id != 2864) || !IP_VALID(port) || ip_type(port) != IKOT_IOKIT_CONNECT) {
++	if (!IP_VALID(port) || ip_type(port) != IKOT_IOKIT_CONNECT) {
 +		return FALSE;
 +	}
 +	io_object_t obj = iokit_lookup_connect_port(port);
 +	if (!obj) {
 +		return FALSE;
 +	}
-+	boolean_t granted = native_adreno_connect_granted(obj);
++	boolean_t granted = native_vt_connect_granted(obj) ||
++	    ((msgh_id == 2863 || msgh_id == 2864) && native_adreno_connect_granted(obj));
 +	iokit_remove_connect_reference(obj);
 +	return granted;
 +}
