@@ -958,7 +958,7 @@ board_specs = [
     (compile_cpp, KITS / 'Opd2515GpuProbe.cpp', OUT / 'Opd2515GpuProbe.o', (), True),
     (compile_cpp, KITS / 'Opd2515AgxAccelerator.cpp', OUT / 'Opd2515AgxAccelerator.o', (), False),
     (compile_cpp, KITS / 'Opd2515Dog.cpp', OUT / 'Opd2515Dog.o', SIZE_OPT, True),
-    (compile_cpp, KITS / 'Opd2515Rproc.cpp', OUT / 'Opd2515Rproc.o', ('-Os',), True),
+    (compile_cpp, KITS / 'Opd2515Rproc.cpp', OUT / 'Opd2515Rproc.o', (), True),
     (compile_cpp, KITS / 'Opd2515Stage6.cpp', OUT / 'Opd2515Stage6.o', ('-Os',), True),
     (compile_cpp, KITS / 'Opd2515Wifi.cpp', OUT / 'Opd2515Wifi.o', (), True),
     (compile_cpp, KITS / 'Opd2515WifiNet.cpp', OUT / 'Opd2515WifiNet.o', (), True),
