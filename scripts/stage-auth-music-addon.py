@@ -57,11 +57,21 @@ def build(tools, work, stage, runtime):
     compat, music, helper = work / "compat", work / "music", work / "helper"
     daemon = work / "anisetted/unixnu-anisetted"
     daemon.parent.mkdir()
+    sapd = work / "sapd/unixnu-sapd"
+    sapd.parent.mkdir()
+    fp_engines = stage / "auth/libexec/unixnu-fp-engines"
+    fp_engines.mkdir(parents=True, exist_ok=True)
     flags = ["--pagesize", "4096"]
     target = ["--target", "arm64e-apple-ios27.0", *flags]
     run(auth / "scripts/build-compat.py", "--output", compat, *target)
     run(auth / "scripts/build-anisetted.py", "--output", daemon, "--sign",
         "--cache-dir", work / "deps", *target)
+    run(auth / "sapd/scripts/build-sapd.py", "--output", sapd, "--sign",
+        "--cache-dir", work / "deps/unicorn-ios", *flags)
+    run(auth / "sapd/scripts/fetch-fp-engines.py",
+        "--cache-dir", work / "deps/fp-engines", "--output", fp_engines)
+    run(auth / "sapd/scripts/fetch-aoskit.py",
+        "--cache-dir", work / "deps/aoskit", "--output", fp_engines)
     run(tools / "music-bridge/build.py", music, "ios27", *flags)
     # The helper's foreign ELF loader explicitly requires the plain arm64 slice.
     run(tools / "corefp-helper/build.py", helper, "ios27", *flags)
@@ -71,6 +81,7 @@ def build(tools, work, stage, runtime):
         ("lib", compat / "lib/libunixnu_apple_auth_store.dylib"),
         ("lib", music / "lib/libunixnu_music_bridge.dylib"),
         ("libexec", daemon),
+        ("libexec", sapd),
         ("libexec", helper / "bin/unixnu-corefp-helper"),
     ]:
         dest = stage / "auth" / directory / binary.name
@@ -81,7 +92,7 @@ def build(tools, work, stage, runtime):
 
     jobs = work / "daemons"
     jobs.mkdir()
-    for name, base in [("anisetted", auth / "anisetted"), ("corefp-helper", helper / "daemons")]:
+    for name, base in [("anisetted", auth / "anisetted"), ("sapd", auth / "sapd"), ("corefp-helper", helper / "daemons")]:
         filename = f"org.unixnu.{name}.plist"
         job = plistlib.loads((base / filename).read_bytes())
         job["ProgramArguments"][0] = f"/usr/libexec/unixnu-{name}"
