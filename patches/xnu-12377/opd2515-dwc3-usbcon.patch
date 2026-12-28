@@ -14,7 +14,7 @@ new file mode 100644
 index 0000000..1111111
 --- /dev/null
 +++ b/bsd/dev/sm8845_usbcon.c
-@@ -0,0 +1,2469 @@
+@@ -0,0 +1,2470 @@
 +/*
 + * sm8845_usbcon: live polled DWC3 USB-C CDC-ACM serial console for OPPO Pad Mini
 + * (OPD2515, Qualcomm SM8845P / Alor). Activated by boot-arg usbcon=1 (wait DTR)
@@ -57,7 +57,8 @@ index 0000000..1111111
 +extern volatile uint32_t armcpu_core_timer[8], armcpu_core_sgi[8];
 +extern volatile uint64_t armcpu_ipi_sent, armcpu_ipi_interrupts;
 +extern int (*PE_halt_restart)(unsigned int type);
-+extern int opd2515_buttons_is_screen_off(void) __attribute__((weak_import));
++int opd2515_buttons_is_screen_off(void) __attribute__((weak));
++__attribute__((weak)) int opd2515_buttons_is_screen_off(void) { return 0; }
 +
 +/* IOPlatformExpert.h halt/restart action types (kPE*CPU) */
 +#define OPD_PE_HALT_CPU                      0u

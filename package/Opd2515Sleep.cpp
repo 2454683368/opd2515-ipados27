@@ -130,7 +130,7 @@ volatile uint32_t gWillSleep, gPoweredOn;   // notifications seen
 volatile uint32_t gSleeping;     // between will-sleep and has-powered-on
 volatile uint32_t gEntriesBefore;
 volatile int32_t  gPollSays;     // what ended the wait: OpdPmic..., 2 = the key could not be read, kSaysAgain
-constexpr int32_t kSaysAgain = 6;      // nobody: this sleep saves little, the system goes down once more
+constexpr int32_t kSaysAgain = 7;      // nobody: this sleep saves little, the system goes down once more (6 is OpdPmicTouch)
 volatile uint32_t gDown;               // the parts are put to rest: from the system's message to its end
 volatile uint32_t gWaking;             // comeUp() is at work
 volatile uint32_t gScreenWanted;       // the power key, the cover or a charger asked for the screen meanwhile
