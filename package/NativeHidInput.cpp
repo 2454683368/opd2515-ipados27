@@ -337,6 +337,12 @@ class NativeHidInput : public IOHIDDevice {
         int nextIds[TOUCH_FINGERS],nextX[TOUCH_FINGERS],nextY[TOUCH_FINGERS];
         for(unsigned i=0;i<count && slot<TOUCH_FINGERS;++i,++slot) {
             unsigned x=transformCoordinate(xs[i],32768),y=transformCoordinate(ys[i],32768);
+            for(unsigned p=0;p<TOUCH_FINGERS;++p) {
+                if(self->prevIds[p]>=0 && (self->prevIds[p]&0xff)==(ids[i]&0xff)) {
+                    if((int)x==self->prevX[p] && (int)y==self->prevY[p]) x^=1u;
+                    break;
+                }
+            }
             unsigned char *f=report+1+slot*6;
             f[0]=3;f[1]=(unsigned char)(ids[i]&0xff);f[2]=(unsigned char)x;f[3]=(unsigned char)(x>>8);f[4]=(unsigned char)y;f[5]=(unsigned char)(y>>8);   // tip, valid
             nextIds[slot]=ids[i];nextX[slot]=(int)x;nextY[slot]=(int)y;

@@ -64,6 +64,8 @@ int  opd2515_sleep_screen_later(void);
 int  opd2515_lpm_is_sleeping(void);
 void opd2515_pmic_irq_init(uint32_t volDownMap, void (*keyWakeCb)(void));
 int  opd2515_pmic_keys_armed(void);
+void opd2515_spmi_ee0_lock(void);
+void opd2515_spmi_ee0_unlock(void);
 volatile uint32_t native_legacy_panel_off = 0;
 int  opd2515_buttons_is_screen_off(void);
 uint64_t opd2515_buttons_screen_off_ms(void);
@@ -324,40 +326,55 @@ void mmioWr32(volatile uint8_t *base, uint64_t off, uint32_t v) {
 bool spmiObsRead8(volatile uint8_t *obs, uint32_t apid, uint8_t reg, uint8_t &out) {
     const uint64_t base = static_cast<uint64_t>(apid) * kObsStrideV8;
     const uint32_t cmd = (1u << 27) | (static_cast<uint32_t>(reg) << 4); // OP_EXT_READL, 1 byte
+    bool ok = false;
+    opd2515_spmi_ee0_lock();
     mmioWr32(obs, base + 0x00u, cmd);
-    for (unsigned i = 0; i < 1000u; ++i) {
+    for (unsigned i = 0; i < 20000u; ++i) {
         const uint32_t st = mmioRd32(obs, base + 0x08u);
         if (st & 1u) {
-            if (st & 0x0eu) return false;
-            out = static_cast<uint8_t>(mmioRd32(obs, base + 0x18u) & 0xffu);
-            return true;
+            if ((st & 0x0eu) == 0u) {
+                out = static_cast<uint8_t>(mmioRd32(obs, base + 0x18u) & 0xffu);
+                ok = true;
+            }
+            break;
         }
-        IODelay(5);
     }
-    return false;
+    opd2515_spmi_ee0_unlock();
+    return ok;
 }
 
-struct VolDebounce {
-    uint32_t stable = 0u;
-    uint32_t pending = 0u;
-    uint8_t  streak = 0u;
+struct BitDebounce {
+    bool    stable = false;
+    bool    pending = false;
+    uint8_t streak = 0u;
 
-    uint32_t step(uint32_t sampleMask, uint8_t need = 3u) {
-        const uint32_t v = sampleMask & 0xcu;
-        if (v == stable) {
-            pending = v;
+    bool step(bool sample, uint8_t pressNeed, uint8_t releaseNeed, uint8_t *abortedStreak = nullptr) {
+        if (abortedStreak) *abortedStreak = 0u;
+        if (sample == stable) {
+            if (!stable && pending && streak > 0u && abortedStreak) {
+                *abortedStreak = streak;
+            }
+            pending = sample;
             streak = 0u;
-        } else if (v == pending) {
+        } else if (sample == pending) {
+            const uint8_t need = sample ? pressNeed : releaseNeed;
             if (++streak >= need) {
-                stable = v;
+                stable = sample;
                 streak = 0u;
             }
         } else {
-            pending = v;
+            pending = sample;
             streak = 1u;
+            const uint8_t need = sample ? pressNeed : releaseNeed;
+            if (streak >= need) {
+                stable = sample;
+                streak = 0u;
+            }
         }
         return stable;
     }
+
+    bool isPending() const { return pending != stable; }
 };
 
 void spmiButtonPollThread(void *, wait_result_t) {
@@ -425,7 +442,9 @@ void spmiButtonPollThread(void *, wait_result_t) {
     uint32_t prevRawMask = 0;
     uint32_t prevMask = 0;
     uint32_t prevSentMask = 0;
-    VolDebounce volDeb;
+    BitDebounce pwrDeb, volUpDeb, volDnDeb;
+    uint32_t pwrGlitchLogCnt = 0u;
+    bool pendingWakeSuppress = false;
     uint32_t sendTargetMask = 0;
     uint32_t sendRetryCnt = 0;
     uint32_t sendErrLogCnt = 0;
@@ -455,21 +474,46 @@ void spmiButtonPollThread(void *, wait_result_t) {
             if ((sts & kBitGpio) == 0u) rawMask |= (1u << 3); // Active LOW -> Consumer Volume Decrement
         }
         prevRawMask = rawMask;
-        // Require 3 consecutive consistent polls (~24 ms, matching ColorOS DT 32 ms debounce)
-        // on volume keys to filter electrical/GPIO6 bounce while keeping Power instantaneous.
-        uint32_t mask = (rawMask & ~0xcu) | volDeb.step(rawMask);
+        uint8_t pwrAborted = 0u;
+        uint32_t mask = 0u;
+        // Power: 5 consecutive 8 ms polls (~32-40 ms, matching ColorOS DT 32 ms debounce) on press,
+        // 3 polls (~16-24 ms) on release. Volume keys: 3 polls (~16-24 ms) independently per bit.
+        if (pwrDeb.step((rawMask & (1u << 1)) != 0u, 5u, 3u, &pwrAborted)) mask |= (1u << 1);
+        if (volUpDeb.step((rawMask & (1u << 2)) != 0u, 3u, 3u))            mask |= (1u << 2);
+        if (volDnDeb.step((rawMask & (1u << 3)) != 0u, 3u, 3u))            mask |= (1u << 3);
+        if (pwrAborted > 0u && pwrGlitchLogCnt < 32u) {
+            ++pwrGlitchLogCnt;
+            sm8845_usbcon_printf("[btn27] pwr glitch rejected (streak=%u off=%d)\r\n",
+                                 static_cast<unsigned>(pwrAborted),
+                                 opd2515_buttons_is_screen_off());
+        }
         if (__atomic_load_n(&gSwapVol, __ATOMIC_ACQUIRE) != 0u) {
             const uint32_t vu = (mask >> 2) & 1u;
             const uint32_t vd = (mask >> 3) & 1u;
             mask = (mask & ~0xcu) | (vd << 2) | (vu << 3);
         }
         if (__atomic_exchange_n(&gWakeByPower, 0u, __ATOMIC_ACQ_REL) != 0u) {
-            suppressReleaseToggle = (mask & 2u) != 0u;
+            if ((mask & 2u) != 0u) {
+                suppressReleaseToggle = true;
+                pendingWakeSuppress = false;
+            } else if ((rawMask & 2u) != 0u) {
+                pendingWakeSuppress = true;
+            } else {
+                suppressReleaseToggle = false;
+                pendingWakeSuppress = false;
+            }
             if (gAsyncWakeCall) thread_call_enter(gAsyncWakeCall);
             else applyScreenOffState(false, "wake");
         }
+        if (pendingWakeSuppress && (rawMask & 2u) == 0u && (mask & 2u) == 0u) {
+            pendingWakeSuppress = false;
+        }
         const uint64_t now = mach_absolute_time();
         if ((mask & 2u) && !(prevMask & 2u)) {
+            if (pendingWakeSuppress) {
+                suppressReleaseToggle = true;
+                pendingWakeSuppress = false;
+            }
             // Invalidate any pending lock fallback from a previous Power tap.
             __atomic_add_fetch(&gLockFallbackGen, 1u, __ATOMIC_ACQ_REL);
             if (gLockFallbackCall) (void)thread_call_cancel(gLockFallbackCall);
@@ -490,7 +534,7 @@ void spmiButtonPollThread(void *, wait_result_t) {
             longPress = false;
             hadChord = (mask & 0xcu) != 0u;
             const int curOff = opd2515_buttons_is_screen_off();
-            if (pwrLogCount < 20u) {
+            if (pwrLogCount < 64u) {
                 ++pwrLogCount;
                 sm8845_usbcon_printf("[btn27] pwr PRESS off=%d mask=0x%x\r\n", curOff, mask);
             }
@@ -508,7 +552,7 @@ void spmiButtonPollThread(void *, wait_result_t) {
             absolutetime_to_nanoseconds(now - pressedAt, &ns);
             if (ns >= 600000000ULL) longPress = true;
             if (!(mask & 2u)) {
-                if (pwrLogCount < 20u) {
+                if (pwrLogCount < 64u) {
                     ++pwrLogCount;
                     sm8845_usbcon_printf("[btn27] pwr RELEASE dur=%llums long=%u chord=%u supp=%u off=%d\r\n",
                                          static_cast<unsigned long long>(ns / 1000000ULL),
@@ -574,8 +618,8 @@ void spmiButtonPollThread(void *, wait_result_t) {
                 }
             }
         }
-        const bool volPending = (volDeb.pending != volDeb.stable);
-        const bool anyHeld = (mask != 0u) || (sentMask != 0u) || volPending;
+        const bool btnPending = pwrDeb.isPending() || volUpDeb.isPending() || volDnDeb.isPending();
+        const bool anyHeld = (mask != 0u) || (sentMask != 0u) || btnPending;
         if (!anyHeld) __atomic_store_n(&gKeyDone, keySeq, __ATOMIC_RELEASE);
         if (!anyHeld && opd2515_buttons_is_screen_off() != 0 && opd2515_pmic_keys_armed()) {
             uint64_t deadline = 0;

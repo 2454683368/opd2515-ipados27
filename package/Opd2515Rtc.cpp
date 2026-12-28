@@ -117,6 +117,18 @@ static inline void rtcUnlock() {
     __atomic_store_n(&gRtc.lock, 0u, __ATOMIC_RELEASE);
 }
 
+static volatile uint32_t gSpmiEe0Lock = 0u;
+
+static inline void spmiEe0Lock() {
+    while (__atomic_exchange_n(&gSpmiEe0Lock, 1u, __ATOMIC_ACQUIRE) != 0u) {
+        __asm__ volatile("yield" ::: "memory");
+    }
+}
+
+static inline void spmiEe0Unlock() {
+    __atomic_store_n(&gSpmiEe0Lock, 0u, __ATOMIC_RELEASE);
+}
+
 __attribute__((noinline))
 bool ensureProbedLocked() {
     if (gRtc.probed) return gRtc.rtcObsVa != nullptr && gRtc.sdamObsVa != nullptr;
@@ -181,33 +193,43 @@ __attribute__((noinline))
 int obsRead(volatile uint8_t *obsVa, uint8_t regAddr, uint8_t byteCount, uint32_t *outVal) {
     if (!obsVa || !outVal || byteCount == 0u || byteCount > 4u) return -1;
     const uint32_t cmd = (kOpExtReadl << 27) | (static_cast<uint32_t>(regAddr) << 4) | (byteCount - 1u);
+    int rc = -4;
+    spmiEe0Lock();
     mmioWr32(obsVa, 0x00u, cmd);
     for (uint32_t i = 0u; i < 20000u; ++i) {
         const uint32_t st = mmioRd32(obsVa, 0x08u);
         if (st & kStatusDone) {
-            if (st & kStatusErrMask) return -3;
-            *outVal = mmioRd32(obsVa, 0x18u);
-            return 0;
+            if (st & kStatusErrMask) {
+                rc = -3;
+            } else {
+                *outVal = mmioRd32(obsVa, 0x18u);
+                rc = 0;
+            }
+            break;
         }
     }
-    return -4;
+    spmiEe0Unlock();
+    return rc;
 }
 
 // Strictly whitelisted 4-byte LE write to sdam@7100 offset 0xbc..0xbf only.
 __attribute__((noinline))
 int sdamWriteRtcCellLocked(uint32_t cellVal) {
     if (!gRtc.sdamWrOk || !gRtc.sdamChnVa) return -1;
+    int rc = -4;
+    spmiEe0Lock();
     mmioWr32(gRtc.sdamChnVa, 0x10u, cellVal); // WDATA0
     const uint32_t cmd = (static_cast<uint32_t>(kSdamRtcOffCell) << 4) | 3u; // EXT_WRITEL (0), bc=3 (4B)
     mmioWr32(gRtc.sdamChnVa, 0x00u, cmd);
     for (uint32_t i = 0u; i < 20000u; ++i) {
         const uint32_t st = mmioRd32(gRtc.sdamChnVa, 0x08u);
         if (st & kStatusDone) {
-            if (st != kStatusDone) return -3;
-            return 0;
+            rc = (st == kStatusDone) ? 0 : -3;
+            break;
         }
     }
-    return -4;
+    spmiEe0Unlock();
+    return rc;
 }
 
 __attribute__((noinline))
@@ -419,6 +441,7 @@ extern "C" int opd2515_sdam71_write_u32_bg(uint32_t newVal, uint32_t *outReadbac
         rtcUnlock();
         return -2;
     }
+    spmiEe0Lock();
     mmioWr32(gRtc.sdamChnVa, 0x10u, newVal); // WDATA0
     const uint32_t cmd = (0xb8u << 4) | 3u;  // EXT_WRITEL (0), offset 0xb8, bc=3 (4B)
     mmioWr32(gRtc.sdamChnVa, 0x00u, cmd);
@@ -430,6 +453,7 @@ extern "C" int opd2515_sdam71_write_u32_bg(uint32_t newVal, uint32_t *outReadbac
             break;
         }
     }
+    spmiEe0Unlock();
     uint32_t rb = 0u;
     int rrc = (wrc == 0) ? obsRead(gRtc.sdamObsVa, 0xb8u, 4u, &rb) : -1;
     rtcUnlock();
@@ -698,16 +722,20 @@ __attribute__((noinline))
 static int adcWriteByteLocked(uint8_t off, uint8_t val) {
     if (!gAdc.wrOk || !gAdc.chnVa) return -1;
     if (!opd2515_power::isAllowedAdc5Sdam0WriteOff(off)) return -2;
+    int rc = -4;
+    spmiEe0Lock();
     mmioWr32(gAdc.chnVa, 0x10u, static_cast<uint32_t>(val));
     const uint32_t cmd = (static_cast<uint32_t>(off) << 4) | 0u; // EXT_WRITEL, 1 byte
     mmioWr32(gAdc.chnVa, 0x00u, cmd);
     for (uint32_t i = 0u; i < 20000u; ++i) {
         const uint32_t st = mmioRd32(gAdc.chnVa, 0x08u);
         if (st & kStatusDone) {
-            return (st == kStatusDone) ? 0 : -3;
+            rc = (st == kStatusDone) ? 0 : -3;
+            break;
         }
     }
-    return -4;
+    spmiEe0Unlock();
+    return rc;
 }
 
 static inline int adcReadByteLocked(uint8_t off, uint8_t *out) {
@@ -865,13 +893,19 @@ static int plugPinRead(const PlugPinPort &p, uint8_t reg, uint8_t *out) {
 __attribute__((noinline))
 static int plugPinWrite(const PlugPinPort &p, uint8_t reg, uint8_t val) {
     if (!p.chnVa || (reg != opd2515_power::kPinRegPull && reg != opd2515_power::kPinRegEn)) return -1;
+    int rc = -4;
+    spmiEe0Lock();
     mmioWr32(p.chnVa, 0x10u, val);
     mmioWr32(p.chnVa, 0x00u, static_cast<uint32_t>(reg) << 4);   // EXT_WRITEL, 1 byte
     for (uint32_t i = 0u; i < 20000u; ++i) {
         const uint32_t st = mmioRd32(p.chnVa, 0x08u);
-        if (st & kStatusDone) return st == kStatusDone ? 0 : -3;
+        if (st & kStatusDone) {
+            rc = (st == kStatusDone) ? 0 : -3;
+            break;
+        }
     }
-    return -4;
+    spmiEe0Unlock();
+    return rc;
 }
 
 // May the thermistor on this channel be believed now?
@@ -936,6 +970,14 @@ extern "C" int opd2515_spmi_adc5_read_shell_ntc(int32_t *outBoardDeciC,
 
 // The USB socket's left and right contact, and the connectors inside: the USB board's and the battery's. The answer: which could be read, bit
 // 0 for the first, and so on.
+extern "C" void opd2515_spmi_ee0_lock(void) {
+    spmiEe0Lock();
+}
+
+extern "C" void opd2515_spmi_ee0_unlock(void) {
+    spmiEe0Unlock();
+}
+
 extern "C" uint32_t opd2515_spmi_adc5_read_plug(int32_t outDeciC[4]) {
     static const uint16_t kCh[4] = { opd2515_power::kAdc5ChPlugL, opd2515_power::kAdc5ChPlugR, opd2515_power::kAdc5ChSysTherm8, opd2515_power::kAdc5ChBattCon };
     uint32_t mask = 0u;

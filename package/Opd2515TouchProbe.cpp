@@ -743,7 +743,7 @@ static volatile uint32_t gHidEnable      = 1;
 static volatile int32_t  gThresh         = 120; // detection threshold (~6x above +-20 noise, ~0.47x of -255 finger peak)
 static volatile int32_t  gSign           = -1;  // -1=(base-raw) confirmed on BOE XN254 GT9966; 0=auto, +1=(raw-base)
 static volatile uint32_t gLayout         = 0;   // 0=32x48 (row=0..31->X, col=0..47->Y), 1=48x32 (row=0..47->Y, col=0..31->X)
-static volatile uint32_t gSmooth         = 2;   // EMA weight / 8 (0=raw, 2=25% prev + 75% new)
+static volatile uint32_t gSmooth         = 1;   // 1-Euro strength (0=raw, 1=light, 2=balanced)
 static volatile uint32_t gCmrMode        = 2;   // common-mode rejection: 0=off, 1=row, 2=row+col trimmed mean (+-8 idle noise)
 static volatile uint32_t gRecalReq       = 0;
 static volatile uint32_t gPenTrace       = 0;

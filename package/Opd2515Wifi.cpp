@@ -503,7 +503,7 @@ struct WifiCtrlState {
     volatile bool     diagAutoDisable = false;
     volatile bool     pendDbglogOff = false;
     volatile bool     staPsEnabled = false;
-    volatile bool     staPsAutoEnable = true;
+    volatile bool     staPsAutoEnable = false;
     volatile uint8_t  pendStaPsOp = 0u; // 0=none, 1=off, 2=on (serialized on wifiWorkerLoop)
     uint32_t          connScanLogCnt = 0u;
     volatile uint32_t scanDoneSeq = 0u;
