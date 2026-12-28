@@ -35,6 +35,8 @@ void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 int  opd2515_stage7_handle_s6_cmd(const char *arg);
 void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
 void opd2515_fw_list_slot_part(const char *part_base, const char *dir_path, const char *filter);
+int  opd2515_fw_read_part_file(const char *part_name, const char *path,
+                               uint8_t **out_buf, uint32_t *out_size);
 int  opd2515_fw_read_slot_file(const char *part_base, const char *path,
                                uint8_t **out_buf, uint32_t *out_size,
                                char *out_part_used, size_t out_part_cap);
@@ -577,6 +579,19 @@ bool wifiDownloadBdfFile(uint32_t node, uint32_t port, uint16_t &txn, const char
         return false;
     }
     bool ok = wifiDownloadBdfBuf(node, port, txn, path, buf, sz, fileId, bdfType);
+    opd2515_fw_free_buf(buf, sz);
+    return ok;
+}
+
+bool wifiDownloadBdfEsp(uint32_t node, uint32_t port, uint16_t &txn, const char *espPath, uint32_t fileId, uint8_t bdfType) {
+    uint8_t *buf = nullptr;
+    uint32_t sz = 0;
+    int rc = opd2515_fw_read_part_file("unixnu_esp", espPath, &buf, &sz);
+    if (rc != 0 || !buf || !sz) {
+        if (buf) opd2515_fw_free_buf(buf, sz);
+        return false;
+    }
+    bool ok = wifiDownloadBdfBuf(node, port, txn, espPath, buf, sz, fileId, bdfType);
     opd2515_fw_free_buf(buf, sz);
     return ok;
 }
@@ -1286,6 +1301,8 @@ void runWifiMissionProbe() {
         regdbOk = wifiDownloadBdfBuf(node, port, txn, "odm:wcn7750/regdb.bin",
                                      opd2515_wifi_regdb_image, static_cast<uint32_t>(opd2515_wifi_regdb_size),
                                      gWifiBoardId, 4u);
+    } else if (mode != 1u && wifiDownloadBdfEsp(node, port, txn, "EFI/UniXNU/Firmware/regdb.bin", gWifiBoardId, 4u)) {
+        regdbOk = true;
     } else {
         regdbOk = wifiDownloadBdfFile(node, port, txn, "image/wcn7750/regdb.bin", gWifiBoardId, 4u);
     }
@@ -1295,6 +1312,8 @@ void runWifiMissionProbe() {
         if (!wifiDownloadBdfBuf(node, port, txn, "odm:wcn7750/bdwlan.elf",
                                 opd2515_wifi_bdwlan_image, static_cast<uint32_t>(opd2515_wifi_bdwlan_size),
                                 gWifiBoardId, 1u)) return;
+    } else if (mode != 1u && wifiDownloadBdfEsp(node, port, txn, "EFI/UniXNU/Firmware/bdwlan.elf", gWifiBoardId, 1u)) {
+        // Loaded own-device ODM ELF board data from unixnu_esp.
     } else {
         const char *bdfPath = (mode == 1u) ? "image/wcn7750/bdwlan.bin" : "image/wcn7750/bdwlan.e01";
         if (!wifiDownloadBdfFile(node, port, txn, bdfPath, gWifiBoardId, 0u)) return;
@@ -1444,12 +1463,14 @@ void runWifiStepCmd() {
                 (void)wifiDownloadBdfBuf(node, port, txn, "odm:wcn7750/regdb.bin",
                                          opd2515_wifi_regdb_image, static_cast<uint32_t>(opd2515_wifi_regdb_size),
                                          gWifiBoardId, 4u);
+            else
+                (void)wifiDownloadBdfEsp(node, port, txn, "EFI/UniXNU/Firmware/regdb.bin", gWifiBoardId, 4u);
             if (opd2515_wifi_bdwlan_size > 0u)
                 (void)wifiDownloadBdfBuf(node, port, txn, "odm:wcn7750/bdwlan.elf",
                                          opd2515_wifi_bdwlan_image, static_cast<uint32_t>(opd2515_wifi_bdwlan_size),
                                          gWifiBoardId, 1u);
-            else
-                sm8845_usbcon_printf("[s6] wifi step bdf odm: pinned ODM BDF not linked\r\n");
+            else if (!wifiDownloadBdfEsp(node, port, txn, "EFI/UniXNU/Firmware/bdwlan.elf", gWifiBoardId, 1u))
+                sm8845_usbcon_printf("[s6] wifi step bdf odm: pinned/ESP ODM BDF not present\r\n");
             return;
         }
         char path[96] = "image/wcn7750/bdwlan.e01";

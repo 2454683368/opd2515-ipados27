@@ -14,6 +14,8 @@ namespace opd2515_battery {
 constexpr char kPackSerial[] = "OPD2515-BATTERY-INTERNAL";
 static_assert(sizeof(kPackSerial) - 1 != 17 && sizeof(kPackSerial) - 1 != 18, "powerd would read a date from the serial number");
 
+inline bool temperatureValid(int64_t centiC) { return centiC > -2000 && centiC < 8000; }
+
 struct PackReading {
     int64_t percent;
     int64_t mv;

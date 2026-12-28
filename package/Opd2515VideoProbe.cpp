@@ -476,6 +476,28 @@ static int opSetHwMode(void *) {
     return 0;
 }
 
+// Device/WriteCombine mappings reject DC ZVA and unaligned stores. A null source clears the BSS tail.
+static void storeVideoFwBytes(volatile uint8_t *dst, const uint8_t *src, size_t len) {
+    while (len && (reinterpret_cast<uintptr_t>(dst) & 7u)) {
+        *dst++ = src ? *src++ : 0;
+        --len;
+    }
+    while (len >= sizeof(uint64_t)) {
+        uint64_t word = 0;
+        if (src) {
+            __builtin_memcpy(&word, src, sizeof(word));
+            src += sizeof(word);
+        }
+        *reinterpret_cast<volatile uint64_t *>(dst) = word;
+        dst += sizeof(word);
+        len -= sizeof(word);
+    }
+    while (len) {
+        *dst++ = src ? *src++ : 0;
+        --len;
+    }
+}
+
 static void opPowerOffHardware(void *) {
     mmioRmw32(gV.vcc.va, kVccMvs0Vpp0Cbcr, 1u, 0u);
     mmioRmw32(gV.vcc.va, kVccMvs0bCbcr,    1u, 0u);
@@ -578,16 +600,17 @@ static int opLoadFirmware(void *) {
                 uint64_t rel = 0;
                 if (qcom_mdt_place(mdt, i, kCarveoutPhys, kCarveoutSize, &rel) != QcomMdtOk) { ok = false; break; }
                 uint64_t done = 0;
+                volatile uint8_t *dstBase = const_cast<volatile uint8_t *>(carve.va) + rel;
                 while (done < s.file_size) {
                     const size_t chunk = ((s.file_size - done) > kLoadChunkBytes)
                                          ? kLoadChunkBytes : static_cast<size_t>(s.file_size - done);
                     if (opd2515_vfs_fw_read(fwH, s.file_offset + done, loadChunk, chunk) != 0) { ok = false; break; }
-                    memcpy(const_cast<uint8_t *>(carve.va) + rel + done, loadChunk, chunk);
+                    storeVideoFwBytes(dstBase + done, loadChunk, chunk);
                     done += chunk;
                 }
                 if (ok && s.memory_size > s.file_size) {
-                    memset(const_cast<uint8_t *>(carve.va) + rel + s.file_size, 0,
-                           static_cast<size_t>(s.memory_size - s.file_size));
+                    storeVideoFwBytes(dstBase + s.file_size, nullptr,
+                                      static_cast<size_t>(s.memory_size - s.file_size));
                 }
             }
             if (loadChunk) IOFreeData(loadChunk, kLoadChunkBytes);

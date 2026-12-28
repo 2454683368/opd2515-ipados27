@@ -7381,6 +7381,7 @@ extern "C" void opd2515_wifi_run_cmd(const char *subcmd) {
                              gWifi.rxSaQueryCount, gWifi.enterpriseEarlyKeyDrops, gWifi.enterpriseEapolTxReject,
                              gWifi.eapolFrom.foreign);
         wifiDumpEventStats();
+        opd2515_wifi_net_dump_stats();
         static char sDiagBuf[512];
         opd2515_wifi_format_diag(sDiagBuf, sizeof(sDiagBuf));
         sm8845_usbcon_printf("[wifi] diag: %s\r\n", sDiagBuf);
@@ -7581,7 +7582,9 @@ extern "C" void opd2515_wifi_awdl_country_get(char cc[3]) {
 }
 
 extern "C" void opd2515_wifi_awdl_sleep_quiesce_hw(void) {
-    if (!gWifi.awdlEnabled && !gWifi.awdlVdevUp) return;
+    if (!opdAwdlQuiesce(gWifi.awdlEnabled || gWifi.awdlVdevUp, [](int enable, uint32_t mode) {
+            (void)opd2515_wifi_awdl_configure(enable, mode, nullptr);
+        })) return;
     uint32_t seq0 = __atomic_load_n(&gWifi.awdlCmdDoneSeq, __ATOMIC_ACQUIRE);
     __atomic_store_n(&gWifi.pendAwdlSleep, true, __ATOMIC_RELEASE);
     for (uint32_t ms = 0; ms < 40u; ms += 2u) {

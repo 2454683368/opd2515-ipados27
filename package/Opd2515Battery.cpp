@@ -1328,12 +1328,14 @@ public:
         if (fresh) {
             AppleSmartBatteryPack *p = new AppleSmartBatteryPack;
             AppleSmartBatteryBank *b = new AppleSmartBatteryBank;
-            if (p && b && p->init() && b->init() &&
+            const bool attached = p && b && p->init() && b->init() &&
                 p->setProperty("ID", 0ULL, 32) && p->setProperty("BankCount", 1ULL, 32) &&
-                b->setProperty("ID", 0ULL, 32) && p->attach(this) && b->attach(p)) {
+                b->setProperty("ID", 0ULL, 32) && p->attach(this);
+            if (attached && b->attach(p)) {
                 pack = p;
                 bank = b;
             } else {
+                if (attached) p->detach(this); // the registry holds a reference while it is attached
                 OSSafeReleaseNULL(b);
                 OSSafeReleaseNULL(p);
             }
@@ -1347,6 +1349,41 @@ public:
             }
         }
         d->release();
+    }
+
+    __attribute__((noinline))
+    void publishVoltageAndTempExtras(int mv, bool hasTemp, int temp) {
+        static int sBootVoltageMv = 0;
+        if (mv > 0) {
+            if (sBootVoltageMv <= 0) sBootVoltageMv = mv;
+            setNum("AppleRawBatteryVoltage", mv);
+            setNum("BootVoltage", sBootVoltageMv);
+        }
+        if (hasTemp && opd2515_battery::temperatureValid(temp)) {
+            setNum("Temperature", temp);
+            setNum("VirtualTemperature", temp);
+        }
+    }
+
+    __attribute__((noinline))
+    void publishChargerData(bool ext, bool charging, bool paused) {
+        if (OSDictionary *cdata = OSDictionary::withCapacity(4)) {
+            const uint32_t notChargingReason = (!ext || charging) ? 0u : (paused ? 0x400000u : 0x1u);
+            auto put = [&](const char *k, uint32_t v) {
+                if (OSNumber *n = OSNumber::withNumber(static_cast<unsigned long long>(v), 32)) {
+                    cdata->setObject(k, n);
+                    n->release();
+                }
+            };
+            put("IsCharging", charging ? 1u : 0u);
+            put("NotChargingReason", notChargingReason);
+            put("SlowChargingReason", 0u);
+            if (const OSSymbol *ck = OSSymbol::withCString("ChargerData")) {
+                setPSProperty(ck, cdata);
+                ck->release();
+            }
+            cdata->release();
+        }
     }
 
     void finishCycle() {
@@ -1392,7 +1429,8 @@ public:
         if (mv > 0) setVoltage(static_cast<unsigned>(mv));
         setAmperage(ma);
         setNum("InstantAmperage", ma);
-        if (has(5) && temp > -2000 && temp < 8000) setNum("Temperature", temp);
+        publishVoltageAndTempExtras(mv, has(5), temp);
+        publishChargerData(ext, charging, chgLimit.paused);
         if (has(6) && vals[6] > 0) setNum("AppleRawCurrentCapacity", vals[6] / 1000);
         if (has(7) && vals[7] >= 0) setCycleCount(static_cast<unsigned>(vals[7]));
         if (has(9) && vals[9] > 0) {
@@ -1542,6 +1580,8 @@ public:
         // Stock sysfs only reports the generic "oplus battery" model and no vendor.
         setStr("DeviceName", "OPD2515");
         setStr(kIOPMPSManufacturerKey, "OPPO");
+        setStr(kIOPMPSBatteryHealthKey, "Good");
+        setNum("PermanentFailureStatus", 0);
 
         const OpdGlinkClient cb = { onState, onReceive };
         chan = opd2515_glink_register(OPD_EDGE_SOCCP, "PMIC_RTR_SOCCP_APPS", 560u, 8u, 1, &cb, this);
