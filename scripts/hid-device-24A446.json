@@ -837,6 +837,7 @@
   "__ZN11IOHIDDeviceC2EPK11OSMetaClass": "0xfffffe000a1b5574",
   "__ZN11IOHIDDeviceD2Ev": "0xfffffe000a1b55ac",
   "__ZN11IOHIDDevice10gMetaClassE": "0xfffffe000bb40ff8",
-  "__ZTV11IOHIDDevice": "0xfffffe00083494f8"
+  "__ZTV11IOHIDDevice": "0xfffffe00083494f8",
+  "_opd2515_hid_24a446_vendor_defined_event": "0xfffffe000a1e7f18"
  }
 }

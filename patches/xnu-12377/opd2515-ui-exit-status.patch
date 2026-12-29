@@ -1,6 +1,6 @@
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
-@@ -2353,2 +2353,66 @@
+@@ -2353,2 +2353,74 @@
  	exitval = p->p_xstat;
 +	/* Only fixed UI/network/auth service labels, wait status, and exit reason codes. No user paths or payloads. */
 +	if (exitval != 0) {
@@ -54,6 +54,14 @@
 +			label = "SpringBoard";
 +		} else if (strcmp(p->p_comm, "com.apple.WebKi") == 0 || strcmp(p->p_comm, "com.apple.WebKit.GPU") == 0) {
 +			label = "WebKit.GPU";
++		} else if (strcmp(p->p_comm, "bili-universal") == 0) {
++			label = "bili-universal";
++		} else if (strcmp(p->p_comm, "Bilibili") == 0) {
++			label = "Bilibili";
++		} else if (strcmp(p->p_comm, "AppleTV") == 0) {
++			label = "AppleTV";
++		} else if (strcmp(p->p_comm, "TV") == 0) {
++			label = "TV";
 +		}
 +		if (label) {
 +			if (p->p_exit_reason) {
@@ -91,7 +99,7 @@
  
  bool panic_on_exception_triage = false;
  
-@@ -957,5 +965,55 @@
+@@ -957,5 +965,59 @@
  		/* Note this may consume control flow if it decides the exception is unrecoverable. */
  		maybe_unrecoverable_exception_triage(exception, code);
  	}
@@ -128,7 +136,11 @@
 +			     strcmp(ui_name, "PosterBoard") == 0 ||
 +			     strcmp(ui_name, "SpringBoard") == 0 ||
 +			     strcmp(ui_name, "com.apple.WebKi") == 0 ||
-+			     strcmp(ui_name, "com.apple.WebKit.GPU") == 0)) {
++			     strcmp(ui_name, "com.apple.WebKit.GPU") == 0 ||
++			     strcmp(ui_name, "bili-universal") == 0 ||
++			     strcmp(ui_name, "Bilibili") == 0 ||
++			     strcmp(ui_name, "AppleTV") == 0 ||
++			     strcmp(ui_name, "TV") == 0)) {
 +#if __arm64__
 +				arm_saved_state_t *ui_ss = find_user_regs(thread);
 +				if (ui_ss != NULL) {

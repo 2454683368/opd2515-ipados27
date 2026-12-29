@@ -40,6 +40,9 @@ extern "C" IOReturn opd2515_spu_client_open(IOService *provider, task_t task, vo
                                             IOUserClient **handler);
 extern "C" uint64_t mach_absolute_time(void);
 extern "C" void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);
+extern "C" OSObject *opd2515_hid_24a446_vendor_defined_event(
+    uint64_t timeStamp, uint32_t usagePage, uint32_t usage,
+    uint32_t version, uint8_t *data, uint32_t length, uint32_t options);
 // Optional touch digitizer fed by the board touch probe (kits/sheng/TouchProbe.cpp): finger set published with a seqlock.
 extern "C" {
 extern volatile uint32_t native_touch_seq, native_touch_count, native_touch_hid_reports;
@@ -84,10 +87,14 @@ static const unsigned char touchDescriptor[]={
     FINGER_DESC FINGER_DESC FINGER_DESC FINGER_DESC FINGER_DESC
     0x09,0x54,0x75,0x08,0x95,0x01,0x15,0x00,0x26,0xff,0x00,0x81,0x02,0xc0
 };
-// 24A446-verified sensor HID descriptors (matching UniXNU/QcomQshSensors FuxiSensorsHidLog.c):
+// 24A446-verified sensor HID descriptors:
 //   - Accel (0xff00/0x03): Feature Report 2 (interval+latency us), Input Report 1 (3x32-bit LE, 10^-4 g)
 //   - Gyro  (0xff00/0x09): Feature Report 2 (interval+latency us), Input Report 1 (3x32-bit LE, 10^-4 rad/s)
-//   - Orient (0x0020/0x8a): Input Report 1 (7-bit 0xff0c/0x64..0x6a + 1-bit pad + 8B 0xff15/0x02 us timestamp)
+//   - Orient (0x0020/0x8a): Input Report 1 (8 bytes total):
+//       * Byte 1 (bits 0..6): 0xff0c/0x64..0x6a discrete CMUsage flags + 1 pad bit -> kIOHIDOrientationTypeCMUsage
+//       * Bytes 2..7: 0x20/0x047f..0x0481 TiltX/Y/Z (3x16-bit signed [-1800, 1800], 0.1 deg) -> kIOHIDOrientationTypeTilt
+//     Note: 24A446 IOHIDEventDriver ignores inline 0xff15/0x02 bytes in the descriptor; edge::dispatch()
+//     attaches the 8-byte LE mach_absolute_time vendorDefinedEvent child (0xff15/0x02) on every motion event.
 #define OPD_SNS_INTERVAL \
     0x85,0x02,0x05,0x20,0x0a,0x0e,0x03,0x0a,0x1b,0x03,0x15,0x00,0x27,0xff,0xff,0xff,0x7f,0x55,0x00,0x75,0x20, \
     0x95,0x02,0xb1,0x02
@@ -100,11 +107,12 @@ static const unsigned char gyroSensorDescriptor[]={OPD_SNS_AXES(0x09, 0x0457)};
 static const unsigned char orientSensorDescriptor[]={
     0x05,0x20,0x09,0x8a,0xa1,0x01,0x85,0x01,
     0x06,0x0c,0xff,0x19,0x64,0x29,0x6a,0x15,0x00,0x25,0x01,
-    0x75,0x01,0x95,0x07,0x81,0x02,
+    0x55,0x00,0x75,0x01,0x95,0x07,0x81,0x02,
     0x75,0x01,0x95,0x01,0x81,0x03,
-    0x06,0x00,0xff,0x09,0x23,0xa1,0x00,
-    0x15,0x00,0x26,0xff,0x00,0x06,0x15,0xff,0x09,0x02,
-    0x95,0x08,0x75,0x08,0x81,0x02,0xc0,0xc0
+    0x05,0x20,0x16,0xf8,0xf8,0x26,0x08,0x07,0x55,0x0f,
+    0x75,0x10,0x95,0x03,
+    0x0a,0x7f,0x04,0x0a,0x80,0x04,0x0a,0x81,0x04,
+    0x81,0x02,0xc0
 };
 #undef OPD_SNS_AXES
 #undef OPD_SNS_INTERVAL
@@ -139,24 +147,33 @@ extern "C" {volatile uint32_t native_touch_hid_multi[3];}
 extern "C" {volatile uint32_t native_touch_edge_stats[4];} // installed stays zero
 static void install(IORegistryEntry *) {}
 #else
-enum {kSlots=256,kDispatch=198,kGetType=18,kGetInteger=23,kSetInteger=24,kGetFixed=25,kContacts=256};
-enum : uint32_t {kDigitizer=11,kX=0xB0000,kY=0xB0001,kIndex=0xB0005,kMask=0xB0007,kTouch=0xB0009,kMaskTouch=2,kFromEdgeTip=0x800};
+enum {kSlots=256,kAppendChild=15,kGetTimeStamp=16,kDispatch=198,kGetType=18,kGetInteger=23,kSetInteger=24,kGetFixed=25,kContacts=256};
+enum : uint32_t {kOrientation=10,kDigitizer=11,kAccelerometer=13,kGyro=20,kX=0xB0000,kY=0xB0001,kIndex=0xB0005,kMask=0xB0007,kTouch=0xB0009,kMaskTouch=2,kFromEdgeTip=0x800,kAppleVendorSensorPage=0xFF15u,kAppleTimesyncUsage=0x02u};
 // 96 panel pixels of 1680 x 2520 (OPPO Pad Mini OPD2515 curved-corner portrait panel), in the driver's normalised IOFixed coordinates.
 static const int32_t kEdgeX=96*65536/1680,kEdgeY=96*65536/2520;
+struct VtableEntry {
+    void **orig;
+    void **patched;
 #if __has_feature(ptrauth_calls)
-static void (*originalDispatch)(IOService *,OSObject *,IOOptionBits);
+    void (*origDispatch)(IOService *,OSObject *,IOOptionBits);
 #else
-static uintptr_t originalDispatch;
+    uintptr_t origDispatch;
 #endif
+};
+static constexpr unsigned kMaxVtables=4;
+static VtableEntry gVtables[kMaxVtables];
+static volatile unsigned gVtableCount=0;
+static volatile uint32_t gInstallSpin=0;
 static bool fromEdge[kContacts];
 extern "C" {volatile uint32_t native_touch_edge_stats[4];}   // [0] installed, [1] contacts begun, [2] of them at an edge, [3] skipped events
 // [0] reports with two or more fingers down, [1] the most fingers down in one report, [2] tip-up entries sent for vanished fingers
 extern "C" {volatile uint32_t native_touch_hid_multi[3];}
+extern "C" {volatile uint32_t native_motion_timesync_attached=0;}
 #if __has_feature(ptrauth_calls)
 // arm64e (iPadOS 27): an object's vtable pointer is signed with the DA key (address of the object, discriminator 0xcda1 of OSMetaClassBase),
 // each slot with the IA key (address of the slot, the discriminator of the virtual function). IOHIDFamily-2238.120.5 keeps the slot numbers
 // above; the discriminators are those of 24A446's vtables.
-enum : uint16_t {kDivDispatch=0x1134,kDivGetType=0x8758,kDivGetInteger=0x02c5,kDivSetInteger=0x130e,kDivGetFixed=0xf637,kVptrDiscriminator=0xcda1};
+enum : uint16_t {kDivAppendChild=0x2c9e,kDivGetTimeStamp=0xf7f8,kDivDispatch=0x1134,kDivGetType=0x8758,kDivGetInteger=0x02c5,kDivSetInteger=0x130e,kDivGetFixed=0xf637,kVptrDiscriminator=0xcda1};
 static void **vtableOf(void *object) {
     return reinterpret_cast<void **>(ptrauth_auth_data(*reinterpret_cast<void **>(object),ptrauth_key_process_independent_data,
         ptrauth_blend_discriminator(object,kVptrDiscriminator)));
@@ -196,26 +213,61 @@ static bool mark(void *child) {
     return edged;
 }
 static void dispatch(IOService *self,OSObject *event,IOOptionBits options) {
-    if(event && call<uint32_t,IOOptionBits>(event,kGetType,kDivGetType,0)==kDigitizer) {
-        OSArray *children=*reinterpret_cast<OSArray **>(reinterpret_cast<uint8_t *>(event)+24);
-        if(children && OSDynamicCast(OSArray,children) && children->getCount()) {
-            // A collection (the driver's touch-screen dispatch): its mask is the union of its fingers', so it takes the bit as well.
-            bool any=false;
-            for(unsigned i=0;i<children->getCount();++i) {
-                OSObject *child=children->getObject(i);
-                if(child && child->metaCast("IOHIDEvent"))any|=mark(child);
-                else native_touch_edge_stats[3]=native_touch_edge_stats[3]+1;
-            }
-            if(any) {
-                const uint32_t mask=(uint32_t)call<int32_t,uint32_t,IOOptionBits>(event,kGetInteger,kDivGetInteger,kMask,0);
-                call<void,uint32_t,int32_t,IOOptionBits>(event,kSetInteger,kDivSetInteger,kMask,(int32_t)(mask|kFromEdgeTip),0);
-            }
-        } else if(!children || (OSDynamicCast(OSArray,children) && !children->getCount())) mark(event);   // one transducer dispatched on its own
-    }
+    const unsigned n=__atomic_load_n(&gVtableCount,__ATOMIC_ACQUIRE);
 #if __has_feature(ptrauth_calls)
-    originalDispatch(self,event,options);
+    void **vt=self?vtableOf(self):nullptr;
+    void (*origFn)(IOService *,OSObject *,IOOptionBits)=nullptr;
 #else
-    reinterpret_cast<void (*)(IOService *,OSObject *,IOOptionBits)>(originalDispatch)(self,event,options);
+    void **vt=self?*reinterpret_cast<void ***>(self):nullptr;
+    uintptr_t origFn=0;
+#endif
+    for(unsigned i=0;i<n;++i) {
+        if(gVtables[i].patched==vt) { origFn=gVtables[i].origDispatch; break; }
+    }
+    if(!origFn && n>0) origFn=gVtables[0].origDispatch;
+    if(event) {
+        const uint32_t evType=call<uint32_t,IOOptionBits>(event,kGetType,kDivGetType,0);
+        if(evType==kDigitizer) {
+            OSArray *children=*reinterpret_cast<OSArray **>(reinterpret_cast<uint8_t *>(event)+24);
+            if(children && OSDynamicCast(OSArray,children) && children->getCount()) {
+                // A collection (the driver's touch-screen dispatch): its mask is the union of its fingers', so it takes the bit as well.
+                bool any=false;
+                for(unsigned i=0;i<children->getCount();++i) {
+                    OSObject *child=children->getObject(i);
+                    if(child && child->metaCast("IOHIDEvent"))any|=mark(child);
+                    else native_touch_edge_stats[3]=native_touch_edge_stats[3]+1;
+                }
+                if(any) {
+                    const uint32_t mask=(uint32_t)call<int32_t,uint32_t,IOOptionBits>(event,kGetInteger,kDivGetInteger,kMask,0);
+                    call<void,uint32_t,int32_t,IOOptionBits>(event,kSetInteger,kDivSetInteger,kMask,(int32_t)(mask|kFromEdgeTip),0);
+                }
+            } else if(!children || (OSDynamicCast(OSArray,children) && !children->getCount())) mark(event);   // one transducer dispatched on its own
+        } else if(evType==kOrientation || evType==kAccelerometer || evType==kGyro) {
+#if __has_feature(ptrauth_calls)
+            uint64_t ts=call<uint64_t>(event,kGetTimeStamp,kDivGetTimeStamp);
+            if(ts==0u) ts=mach_absolute_time();
+            uint8_t tsPayload[8];
+            for(unsigned b=0;b<8;++b) tsPayload[b]=static_cast<uint8_t>(ts>>(8u*b));
+            OSObject *tsChild=opd2515_hid_24a446_vendor_defined_event(
+                ts,kAppleVendorSensorPage,kAppleTimesyncUsage,0u,tsPayload,8u,0u);
+            if(tsChild) {
+                call<void,OSObject *>(event,kAppendChild,kDivAppendChild,tsChild);
+                tsChild->release();
+                const uint32_t cnt=__atomic_add_fetch(&native_motion_timesync_attached,1u,__ATOMIC_RELAXED);
+                static uint32_t sOrientTsLogs=0;
+                if(cnt<=6u || (evType==kOrientation && __atomic_fetch_add(&sOrientTsLogs,1u,__ATOMIC_RELAXED)<8u)) {
+                    sm8845_usbcon_printf("[hid-ts] #%u evType=%u ts=%llu\r\n",
+                        cnt,evType,static_cast<unsigned long long>(ts));
+                }
+            }
+#endif
+        }
+    }
+    if(!origFn) return;
+#if __has_feature(ptrauth_calls)
+    origFn(self,event,options);
+#else
+    reinterpret_cast<void (*)(IOService *,OSObject *,IOOptionBits)>(origFn)(self,event,options);
 #endif
 }
 // This device's own event driver gets the wrapped copy; any other driver keeps the original table.
@@ -252,7 +304,7 @@ static const uint16_t kSlotDiversity[]={
 static constexpr unsigned kDriverSlots=sizeof(kSlotDiversity)/sizeof(kSlotDiversity[0]);
 static_assert(kDriverSlots>kDispatch && kDriverSlots<=kSlots,"the dispatch slot lies in the table");
 static void install(IORegistryEntry *driver) {
-    if(originalDispatch || !driver)return;
+    if(!driver)return;
     if(kSlotDiversity[kDispatch]!=kDivDispatch)return;
     // The table fits these classes only, each checked in 24A446's kernelcache to have exactly these 220 slots with these discriminators:
     // IOHIDEventDriver, and AppleUserHIDEventService, its subclass that drives this device (the user-space HID driver's service). Any
@@ -261,8 +313,27 @@ static void install(IORegistryEntry *driver) {
     const char *name=meta?meta->getClassName():nullptr;
     if(!name || (strcmp(name,"IOHIDEventDriver") && strcmp(name,"AppleUserHIDEventService"))) {native_touch_edge_install[0]=1;return;}
     void **table=vtableOf(driver);
+    {
+        const unsigned cur=__atomic_load_n(&gVtableCount,__ATOMIC_ACQUIRE);
+        for(unsigned i=0;i<cur;++i) {
+            if(gVtables[i].patched==table) {
+                native_touch_edge_install[0]=4;
+                return;
+            }
+            if(gVtables[i].orig==table) {
+                __asm__ volatile("dmb ish":::"memory");
+                *reinterpret_cast<void **>(driver)=ptrauth_sign_unauthenticated(gVtables[i].patched,ptrauth_key_process_independent_data,
+                    ptrauth_blend_discriminator(driver,kVptrDiscriminator));
+                native_touch_edge_install[0]=4;
+                native_touch_edge_stats[0]=1;
+                sm8845_usbcon_printf("[hid-edge] reused class=%s slot_idx=%u\r\n",name,i);
+                return;
+            }
+        }
+    }
     void **copy=static_cast<void **>(IOMalloc(kDriverSlots*sizeof(void *)));
     if(!copy)return;
+    void (*origFn)(IOService *,OSObject *,IOOptionBits)=nullptr;
     unsigned copied=0;
     native_touch_edge_install[2]=kSlots;
     for(unsigned i=0;i<kDriverSlots;++i) {
@@ -273,7 +344,7 @@ static void install(IORegistryEntry *driver) {
             native_touch_edge_install[2]=i;copied=0;break;
         }
         if(i==kDispatch) {
-            originalDispatch=reinterpret_cast<void (*)(IOService *,OSObject *,IOOptionBits)>(
+            origFn=reinterpret_cast<void (*)(IOService *,OSObject *,IOOptionBits)>(
                 ptrauth_sign_unauthenticated(function,ptrauth_key_function_pointer,0));
             function=ptrauth_strip(reinterpret_cast<void *>(&dispatch),ptrauth_key_function_pointer);
         }
@@ -281,25 +352,68 @@ static void install(IORegistryEntry *driver) {
         copied=i+1;
     }
     native_touch_edge_install[1]=copied;
-    if(copied!=kDriverSlots || !originalDispatch) {
-        native_touch_edge_install[0]=2;originalDispatch=nullptr;IOFree(copy,kDriverSlots*sizeof(void *));return;
+    if(copied!=kDriverSlots || !origFn) {
+        native_touch_edge_install[0]=2;IOFree(copy,kDriverSlots*sizeof(void *));return;
     }
-    native_touch_edge_install[0]=3;
+    void **chosen=copy;
+    unsigned chosenIdx=kMaxVtables;
+    bool freeCopy=false;
+    while(__atomic_exchange_n(&gInstallSpin,1u,__ATOMIC_ACQUIRE)!=0u) {}
+    const unsigned cur=gVtableCount;
+    for(unsigned i=0;i<cur;++i) {
+        if(gVtables[i].orig==table) {
+            chosen=gVtables[i].patched;
+            chosenIdx=i;
+            freeCopy=true;
+            break;
+        }
+    }
+    if(!freeCopy) {
+        if(cur<kMaxVtables) {
+            gVtables[cur]={table,copy,origFn};
+            chosenIdx=cur;
+            __atomic_store_n(&gVtableCount,cur+1u,__ATOMIC_RELEASE);
+        } else {
+            freeCopy=true;
+        }
+    }
+    __atomic_store_n(&gInstallSpin,0u,__ATOMIC_RELEASE);
+    if(chosenIdx==kMaxVtables) {
+        IOFree(copy,kDriverSlots*sizeof(void *));
+        return;
+    }
+    if(freeCopy) IOFree(copy,kDriverSlots*sizeof(void *));
+    native_touch_edge_install[0]=freeCopy?4u:3u;
     __asm__ volatile("dmb ish":::"memory");
-    *reinterpret_cast<void **>(driver)=ptrauth_sign_unauthenticated(copy,ptrauth_key_process_independent_data,
+    *reinterpret_cast<void **>(driver)=ptrauth_sign_unauthenticated(chosen,ptrauth_key_process_independent_data,
         ptrauth_blend_discriminator(driver,kVptrDiscriminator));
     native_touch_edge_stats[0]=1;
+    sm8845_usbcon_printf("[hid-edge] installed class=%s slot_idx=%u\r\n",name,chosenIdx);
 }
 #else
 static void install(IORegistryEntry *driver) {
-    if(originalDispatch || !driver)return;
-    uintptr_t *table=*reinterpret_cast<uintptr_t **>(driver);
-    uintptr_t *copy=static_cast<uintptr_t *>(IOMalloc(kSlots*sizeof(uintptr_t)));
+    if(!driver)return;
+    void **table=*reinterpret_cast<void ***>(driver);
+    const unsigned cur=__atomic_load_n(&gVtableCount,__ATOMIC_ACQUIRE);
+    for(unsigned i=0;i<cur;++i) {
+        if(gVtables[i].patched==table) return;
+        if(gVtables[i].orig==table) {
+            __asm__ volatile("dmb ish":::"memory");
+            *reinterpret_cast<void ***>(driver)=gVtables[i].patched;
+            native_touch_edge_stats[0]=1;
+            return;
+        }
+    }
+    if(cur>=kMaxVtables)return;
+    void **copy=static_cast<void **>(IOMalloc(kSlots*sizeof(void *)));
     if(!copy)return;
-    memcpy(copy,table,kSlots*sizeof(uintptr_t));
-    originalDispatch=copy[kDispatch];copy[kDispatch]=(uintptr_t)&dispatch;
+    memcpy(copy,table,kSlots*sizeof(void *));
+    uintptr_t origFn=reinterpret_cast<uintptr_t>(copy[kDispatch]);
+    copy[kDispatch]=reinterpret_cast<void *>(&dispatch);
+    gVtables[cur]={table,copy,origFn};
+    __atomic_store_n(&gVtableCount,cur+1u,__ATOMIC_RELEASE);
     __asm__ volatile("dmb ish":::"memory");
-    *reinterpret_cast<uintptr_t **>(driver)=copy;
+    *reinterpret_cast<void ***>(driver)=copy;
     native_touch_edge_stats[0]=1;
 }
 #endif
@@ -316,6 +430,7 @@ class NativeHidInput : public IOHIDDevice {
     // (Digitizer/Touch Screen) and the Built-In flag, which a combined keyboard-first descriptor would not provide.
     bool touchOnly=false;
     uint8_t sensorKind=0; // 0=none, 1=Accel, 2=Gyro, 3=Orient
+    uint8_t lastOrientBits=0;
     bool isSensor() const {return sensorKind!=0;}
     bool powerKeyOnly=false;
     bool touchRetry=false;
@@ -499,16 +614,29 @@ class NativeHidInput : public IOHIDDevice {
         self->inputLoop->runAction(&NativeHidInput::orientAction,self,reinterpret_cast<void *>(uintptr_t(appleState)));
     }
     IOReturn sendOrientBits(uint8_t bits, int32_t stateForLog) {
-        uint8_t rep[10]={1,bits};
-        writeUsStamp(rep+2);
+        int16_t tx=0,ty=0,tz=0;
+        if(stateForLog==1) { ty=-900; }
+        else if(stateForLog==2) { ty=900; }
+        else if(stateForLog==3) { tx=-900; }
+        else if(stateForLog==4) { tx=900; }
+        uint8_t rep[8]={
+            1u,bits,
+            static_cast<uint8_t>(static_cast<uint16_t>(tx)&0xffu),
+            static_cast<uint8_t>((static_cast<uint16_t>(tx)>>8)&0xffu),
+            static_cast<uint8_t>(static_cast<uint16_t>(ty)&0xffu),
+            static_cast<uint8_t>((static_cast<uint16_t>(ty)>>8)&0xffu),
+            static_cast<uint8_t>(static_cast<uint16_t>(tz)&0xffu),
+            static_cast<uint8_t>((static_cast<uint16_t>(tz)>>8)&0xffu),
+        };
         IOBufferMemoryDescriptor *buf=IOBufferMemoryDescriptor::withBytes(rep,sizeof(rep),kIODirectionNone);
         IOReturn rc=buf?submitReport(buf):kIOReturnNoMemory;
         OSSafeReleaseNULL(buf);
+        if(rc==kIOReturnSuccess) lastOrientBits=bits;
         if(stateForLog>=0) {
             static uint32_t sOLogs=0;
-            if(sOLogs<8u){
-                ++sOLogs;
-                sm8845_usbcon_printf("[hid-sns] orient rc=0x%x state=%d mask=0x%02x\r\n",(unsigned)rc,stateForLog,bits);
+            if(__atomic_fetch_add(&sOLogs,1u,__ATOMIC_RELAXED)<8u){
+                sm8845_usbcon_printf("[hid-sns] orient rc=0x%x state=%d mask=0x%02x tilt=(%d,%d,%d)\r\n",
+                    (unsigned)rc,stateForLog,bits,tx,ty,tz);
             }
         }
         return rc;
@@ -518,7 +646,11 @@ class NativeHidInput : public IOHIDDevice {
         if(!self || !self->hasEventDriverCached())return kIOReturnSuccess;
         const int32_t state=static_cast<int32_t>(uintptr_t(arg));
         if(state<1 || state>6)return kIOReturnSuccess;
-        (void)self->sendOrientBits(static_cast<uint8_t>(1u<<state),state);
+        const uint8_t bits=static_cast<uint8_t>(1u<<state);
+        if(self->lastOrientBits==bits) {
+            (void)self->sendOrientBits(0u,-1);
+        }
+        (void)self->sendOrientBits(bits,state);
         return kIOReturnSuccess;
     }
     static IOReturn replayAction(OSObject *owner,void *,void *,void *,void *) {
@@ -530,11 +662,40 @@ class NativeHidInput : public IOHIDDevice {
         (void)self->sendOrientBits(static_cast<uint8_t>(1u<<state),state);
         return kIOReturnSuccess;
     }
+    static void stampSensorEntry(IORegistryEntry *entry,uint32_t page,uint32_t usage) {
+        if(!entry)return;
+        entry->setProperty("Built-In",kOSBooleanTrue);
+        entry->setProperty("PrimaryUsagePage",static_cast<unsigned long long>(page),32u);
+        entry->setProperty("PrimaryUsage",static_cast<unsigned long long>(usage),32u);
+        OSArray *pairs=OSArray::withCapacity(1u);
+        OSDictionary *pair=OSDictionary::withCapacity(2u);
+        OSNumber *up=OSNumber::withNumber(static_cast<unsigned long long>(page),32u);
+        OSNumber *u=OSNumber::withNumber(static_cast<unsigned long long>(usage),32u);
+        if(pairs && pair && up && u) {
+            pair->setObject("DeviceUsagePage",up);
+            pair->setObject("DeviceUsage",u);
+            pairs->setObject(pair);
+            entry->setProperty("DeviceUsagePairs",pairs);
+        }
+        OSSafeReleaseNULL(u);
+        OSSafeReleaseNULL(up);
+        OSSafeReleaseNULL(pair);
+        OSSafeReleaseNULL(pairs);
+    }
     bool hasEventDriverCached() {
         if(!eventDriverFound) {
             IORegistryEntry *driver=eventDriver(this,4);
             eventDriverFound=driver!=nullptr;
             if(driver) {
+                if(isSensor()) {
+                    const uint32_t page=(sensorKind==3)?0x0020u:0xff00u;
+                    const uint32_t usage=(sensorKind==1)?0x03u:((sensorKind==2)?0x09u:0x8au);
+                    stampSensorEntry(this,page,usage);
+                    IORegistryEntry *iface=driver->getParentEntry(gIOServicePlane);
+                    if(iface && iface!=this) stampSensorEntry(iface,page,usage);
+                    stampSensorEntry(driver,page,usage);
+                    edge::install(driver);
+                }
                 if(!driverLogged && (isSensor() || powerKeyOnly)) {
                     driverLogged=true;
                     const OSMetaClass *meta=driver->getMetaClass();
@@ -548,8 +709,12 @@ class NativeHidInput : public IOHIDDevice {
                     OSSafeReleaseNULL(uo);
                     OSSafeReleaseNULL(po);
                     if(isSensor()) {
-                        sm8845_usbcon_printf("[hid-sns%u] driver=%s page=0x%x usage=0x%x\r\n",
-                            (unsigned)sensorKind,cname,pv,uv);
+                        unsigned edgeState=0u;
+#if __has_feature(ptrauth_calls)
+                        edgeState=edge::native_touch_edge_install[0];
+#endif
+                        sm8845_usbcon_printf("[hid-sns%u] driver=%s page=0x%x usage=0x%x edge=%u\r\n",
+                            (unsigned)sensorKind,cname,pv,uv,edgeState);
                     } else {
                         sm8845_usbcon_printf("[hid-btn] driver=%s page=0x%x usage=0x%x\r\n",
                             cname,pv,uv);

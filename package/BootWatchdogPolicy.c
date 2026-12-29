@@ -50,8 +50,11 @@ static const char lite_jobs[]=
 // lite=3: daily-driver power-saving profile for Wave 4+5 with Apple ID, iCloud, App Store, and Apple Music enabled.
 // Keeps identityservicesd, adid, amsengagementd, icloud, and maild alive while still disabling CPU-hog telemetry,
 // Siri indexing, and SEP-only fairplayd.A2 (which AppleAuthStore requires disabled).
+// com.apple.locationd is disabled on 4K arm64e iPadOS 27 (24A446) because it crash-loops with EXC_ARM_PAC_FAIL
+// (0x1c:0x105) in libdispatch and hangs CoreLocation XPC callers (AppStore, Widgets); auto-rotation works directly
+// via IOHIDEventDriver -> backboardd with 0xFF15/0x02 timesync child events.
 static const char auth_lite_jobs[]=
- "com.apple.CommCenter,"
+ "com.apple.CommCenter,com.apple.locationd,"
  "com.apple.photoanalysisd,com.apple.mediaanalysisd,com.apple.mediastream.mstreamd,"
  "com.apple.findmy.findmybeaconingd,com.apple.financed,com.apple.softwareupdateservicesd,"
  "com.apple.ndoagent,com.apple.biomesyncd,com.apple.eyereliefd,"
@@ -97,6 +100,7 @@ char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 uefi-watchd
     " dpu-hw-vblank=1 opd-dispidle=1 opd-quiet=1 opd-gpu-restart=1"
     " bluetooth=1 audio=5 vt-paravirt=1 opd-stage7=2 opd-fastchg=61"
     " ios-auth-compat=1 ios-store-compat=1 music-bridge=1 unixnu-fp-pager=1"
+    " jetsam-min-mb=512 thid_should_crash=0"
     " vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd,absd,appleaccountd,accountsd,Preferences,cdpd,cloudd,apsd,identityservicesd,mobileactivationd,familycircled,passd,ind,Setup,PurpleBuddy,AppStore,appstored,itunesstored,itunescloudd,storekitd,amsaccountsd,amsengagementd,jetpackassetd,promotedcontentd,adprivacyd,appstorecomponentsd,clipserviced,managedappdistributiond,Music,musicd,Weather,weatherd,WeatherWidget,bluetoothd,BlueTool,sharingd,rapportd,wifip2pd"
 #endif
     ;
