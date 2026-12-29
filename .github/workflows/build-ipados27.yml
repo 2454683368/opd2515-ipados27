@@ -101,7 +101,8 @@ jobs:
           from pathlib import Path
           p = Path("drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm")
           text = p.read_text(encoding="utf-8")
-          if "kIOReturnCannotLock" in text and "#ifndef kIOReturnCannotLock" not in text:
+          changed = False
+          if "#ifndef kIOReturnCannotLock" not in text:
               anchor = "#import <IOSurface/IOSurfaceRef.h>\n"
               assert anchor in text, f"Missing anchor in {p}"
               shim = (
@@ -113,8 +114,16 @@ jobs:
                   + "#define kIOReturnCannotLock ((kern_return_t)0xe00002cc)\n"
                   + "#endif\n"
               )
-              p.write_text(text.replace(anchor, shim, 1), encoding="utf-8")
-              print("Patched iOS kIOReturnSuccess/kIOReturnCannotLock shim in", p)
+              text = text.replace(anchor, shim, 1)
+              changed = True
+          old_fn = "static bool waitSchedSurfaceEnabled() {return waitSchedSurfaceMode()!=0;}"
+          if "[[maybe_unused]] " + old_fn not in text:
+              assert old_fn in text, f"Missing waitSchedSurfaceEnabled anchor in {p}"
+              text = text.replace(old_fn, "[[maybe_unused]] " + old_fn, 1)
+              changed = True
+          if changed:
+              p.write_text(text, encoding="utf-8")
+              print("Patched iOS kIOReturn shim and waitSchedSurfaceEnabled [[maybe_unused]] in", p)
           PY
 
       - uses: actions/setup-python@v5
