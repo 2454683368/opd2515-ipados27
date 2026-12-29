@@ -147,6 +147,9 @@ typedef struct {
 	uint32_t binaries_unmatched;
 	uint64_t pages_decrypted;
 	uint32_t errors;
+	uint32_t last_unmatched_user;
+	uint32_t last_unmatched_key;
+	uint32_t last_unmatched_priv_len;
 } rw_fpdec_stats_t;
 
 void rw_fpdec_secure_zero(void *ptr, size_t len);

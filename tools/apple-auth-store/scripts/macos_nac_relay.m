@@ -1,23 +1,26 @@
 /*
- * macos_nac_relay.m -- Clean-room macOS AAAbsintheSigner loopback relay for NX789J.
+ * macos_nac_relay.m -- Clean-room macOS AAAbsintheSigner loopback relay for UniXNU AppleAuthStore.
  *
- * Compatible with x86_64 and arm64 macOS (VM, Hackintosh, or physical Mac).
- * Dynamically loads AppleAccount.framework at runtime (zero private-framework
- * link dependencies) and serves the 4-byte big-endian length-prefixed JSON
- * protocol consumed by `userland/inject_store26.m` (`rw_nac_bridge_sign`).
+ * Compatible with x86_64 and arm64 macOS (VM, Hackintosh, or physical Mac; no Apple ID
+ * sign-in on the Mac is required). Dynamically loads AppleAccount.framework at runtime
+ * (zero private-framework link dependencies) and serves the 4-byte big-endian
+ * length-prefixed JSON protocol consumed by `unixnu-sapd` (`/private/var/db/unixnu-auth/nac_signer.conf`).
+ *
+ * Build on macOS:
+ *   xcrun clang -O2 -fobjc-arc macos_nac_relay.m -framework Foundation -framework Security -o macos_nac_relay
  *
  * Wire protocol:
  *   Frame: [u32be length (1..1500000)] [UTF-8 JSON payload]
  *   1) Health probe:
  *        Req: {"op":"hello","nonce":"<token>"}
  *        Rep: {"op":"ready","nonce":"<token>","ok":true,"signer":"AAAbsintheSigner"}
- *   2) NAC sign (matches inject_store26.m L7633-7685):
+ *   2) NAC sign:
  *        Req: {"op":"nac-sign","nonce":"<token>","request":<u64>,"body":"<b64>"[,"sha256":"<hex>"]}
  *        Rep: {"op":"nac-sign-reply","nonce":"<token>","request":<u64>,"signature":"<b64>","sha256":"<hex>"}
  *
  * Security invariants:
- *   - Binds strictly to 127.0.0.1 by default (use `hot.py tunnel` or SSH reverse
- *     tunnel to expose locally to NX789J).
+ *   - Binds strictly to 127.0.0.1 by default (use SSH reverse tunnel or USB port-forward
+ *     to expose locally to unixnu-sapd on the iPad).
  *   - Never logs account names, passwords, plaintext request bodies, nonces, or
  *     raw signatures.
  */
@@ -253,7 +256,7 @@ perform_nac_sign(id signer, NSData *body, NSError **errOut)
 	dispatch_time_t wait_until = dispatch_time(DISPATCH_TIME_NOW, RW_NAC_SIGN_TIMEOUT_SEC * NSEC_PER_SEC);
 	if (dispatch_semaphore_wait(sem, wait_until) != 0) {
 		if (errOut != NULL) {
-			*errOut = [NSError errorWithDomain:@"RedwoodNACRelay" code:-1001 userInfo:nil];
+			*errOut = [NSError errorWithDomain:@"UniXNUNACRelay" code:-1001 userInfo:nil];
 		}
 		return nil;
 	}
@@ -440,7 +443,7 @@ main(int argc, char **argv)
 		}
 
 		if (self_test) {
-			static const char kProbe[] = "redwood-nac-selftest-synthetic-payload";
+			static const char kProbe[] = "unixnu-nac-selftest-synthetic-payload";
 			NSData *probe = [NSData dataWithBytes:kProbe length:sizeof(kProbe) - 1u];
 			struct timeval t0, t1;
 			gettimeofday(&t0, NULL);

@@ -13,6 +13,7 @@
 #include <mach-o/loader.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <notify.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <os/log.h>
@@ -60,13 +61,21 @@ xpc_connection_t unixnu_orig_xpc_connection_create_mach_service(
     const char *name, dispatch_queue_t targetq, uint64_t flags)
     XPC_RETURNS_RETAINED __asm__("_xpc_connection_create_mach_service");
 CFTypeRef MGCopyAnswer(CFStringRef key);
+CFTypeRef MGCopyAnswerWithError(CFStringRef key, int *outError);
+CFDictionaryRef MGCopyMultipleAnswers(CFArrayRef keys, CFDictionaryRef options);
 Boolean MGGetBoolAnswer(CFStringRef key);
 SInt32 MGGetSInt32Answer(CFStringRef key, SInt32 defaultVal);
 SInt64 MGGetSInt64Answer(CFStringRef key, SInt64 defaultVal);
 }
 
 #define SAPD_SIGN_URL "http://127.0.0.1:8099/sign"
-#define DEFAULT_STOREFRONT "143465-19,29"
+#define DEFAULT_STOREFRONT "143441-1,30"
+#define RW_STOREFRONT_PERSIST_PATH "/private/var/db/unixnu-auth/storefront.txt"
+#define RW_NAC_SERIAL_PERSIST_PATH "/private/var/db/unixnu-auth/nac_serial.txt"
+#define RW_FALLBACK_SERIAL_NUMBER "C02ZM0A0MD6N"
+
+static NSString *rw_get_aligned_serial_number(void);
+static void rw_note_aligned_serial_number(NSString *srl);
 
 static const char *const kAbsintheRequestsJSON =
     "[{\"criteria\":{\"path\":\"/buyProduct\",\"buyParams\":{\"addFunds\":\"true\"},\"host\":\"buy.itunes.apple.com\"},\"body\":true},"
@@ -85,6 +94,7 @@ static char g_proc[64] = "unknown";
 static NSString *g_storefront = nil;
 static bool g_is_appstore = false;
 static bool g_is_appstored = false;
+static bool g_is_payment_angel = false;
 static bool g_is_store_proc = false;
 static bool g_is_accountsd = false;
 static bool g_is_appleaccountd = false;
@@ -2211,12 +2221,12 @@ rw_aa_should_skip_absinthe_ex(bool anisette_enabled, bool has_completion, bool n
 }
 
 /*
- * 23G90 ind directly invokes -[AAAbsintheSigner signatureForData:completion:]
- * behind a semaphore (0x10001eba4..0x10001ed9c) instead of going through
- * AAURLSessionContext, and cleanly skips attaching an Absinthe header when
- * sig == nil (0x10001ed68: cbz x1, 0x10001ed9c). When no loopback NAC bridge
- * is active, short-circuiting local Absinthe in ind avoids in-process NAC
- * _KxmB0CKvgWt -42184 / AAError -4403 errors.
+ * Preferences, appleaccountd, accountsd, and ind invoke
+ * -[AAAbsintheSigner signatureForData:completion:] (either directly or via
+ * AAURLSessionContext). When no external loopback nac_signer.conf bridge is
+ * active, route all NAC-signer processes through on-device unixnu-sapd
+ * (/absinthe-sign) off the main thread and cleanly return nil if sapd is
+ * unavailable, never falling through to broken in-process _KxmB0CKvgWt (-42184).
  */
 static inline __attribute__((unused)) bool
 rw_aa_absinthe_signer_should_skip_local(
@@ -2225,7 +2235,7 @@ rw_aa_absinthe_signer_should_skip_local(
     bool has_completion,
     bool nac_bridge_active)
 {
-	if (proc == NULL || strcmp(proc, "ind") != 0) {
+	if (!rw_proc_wants_nac_signer_hooks(proc)) {
 		return false;
 	}
 	return rw_aa_should_skip_absinthe_ex(anisette_enabled, has_completion, nac_bridge_active);
@@ -4583,7 +4593,7 @@ rw_sapd_sign(NSData *data)
 	int conn_err = 0;
 	NSData *body = rw_loopback_http_request(8099u, "/sign", @"POST",
 	    @{ @"Content-Type": @"application/octet-stream" }, data,
-	    250, 8000, 65536u, &status, &conn_err);
+	    250, 15000, 65536u, &status, &conn_err);
 	t_in_sapd_sign--;
 	if (status > 0) {
 		rw_cb_ok(&g_sapd_cb_mu, &g_sapd_cb);
@@ -5670,13 +5680,131 @@ hook_acd_moc(id self, SEL _cmd)
 	return ctx;
 }
 
-/* Storefront getters */
+/* Dynamic Storefront learner & getters (Wave 12) */
+static pthread_mutex_t g_sf_mu = PTHREAD_MUTEX_INITIALIZER;
+static __thread int t_in_sf_resolve = 0;
+
+static bool
+rw_storefront_is_valid(NSString *sf)
+{
+	if (![sf isKindOfClass:[NSString class]]) {
+		return false;
+	}
+	const char *s = sf.UTF8String;
+	if (s == NULL || s[0] < '1' || s[0] > '9') {
+		return false;
+	}
+	size_t len = strlen(s);
+	if (len == 0u || len > 48u) {
+		return false;
+	}
+	for (size_t i = 0u; i < len; i++) {
+		unsigned char c = (unsigned char)s[i];
+		if (c < 0x21u || c > 0x7eu) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static NSString *
+rw_current_storefront(void)
+{
+	pthread_mutex_lock(&g_sf_mu);
+	NSString *cur = g_storefront;
+	pthread_mutex_unlock(&g_sf_mu);
+	return cur != nil ? cur : @DEFAULT_STOREFRONT;
+}
+
+static void
+rw_learn_storefront(NSString *sf, bool persist)
+{
+	if (!rw_storefront_is_valid(sf)) {
+		return;
+	}
+	NSString *copySf = [sf copy];
+	bool changed = false;
+	pthread_mutex_lock(&g_sf_mu);
+	if (g_storefront == nil || ![g_storefront isEqualToString:copySf]) {
+		g_storefront = copySf;
+		changed = true;
+	}
+	pthread_mutex_unlock(&g_sf_mu);
+	if (changed) {
+		rw_log("unixnu_auth[%s]: learned dynamic storefront=%s\n", g_proc, copySf.UTF8String);
+		if (persist) {
+			char tmpPath[128];
+			snprintf(tmpPath, sizeof(tmpPath), "%s.%d.tmp", RW_STOREFRONT_PERSIST_PATH, (int)getpid());
+			int fd = open(tmpPath, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+			if (fd >= 0) {
+				const char *utf8 = copySf.UTF8String;
+				size_t ulen = utf8 != NULL ? strlen(utf8) : 0u;
+				bool ok = (ulen > 0u && write(fd, utf8, ulen) == (ssize_t)ulen && write(fd, "\n", 1u) == 1);
+				close(fd);
+				if (ok) {
+					(void)rename(tmpPath, RW_STOREFRONT_PERSIST_PATH);
+				} else {
+					(void)unlink(tmpPath);
+				}
+			}
+		}
+	}
+}
+
 static id (*orig_ams_storefront)(id, SEL);
+
+static NSString *
+rw_resolve_active_or_current_storefront(void)
+{
+	if (t_in_sf_resolve == 0 && orig_ams_storefront != NULL) {
+		t_in_sf_resolve++;
+		Class storeCls = objc_getClass("ACAccountStore");
+		SEL sharedSel = sel_registerName("ams_sharedAccountStore");
+		SEL activeSel = sel_registerName("ams_activeiTunesAccount");
+		SEL sfSel = sel_registerName("ams_storefront");
+		if (storeCls != Nil && [storeCls respondsToSelector:sharedSel]) {
+			id store = ((id (*)(id, SEL))objc_msgSend)(storeCls, sharedSel);
+			if (store != nil && [store respondsToSelector:activeSel]) {
+				id acct = ((id (*)(id, SEL))objc_msgSend)(store, activeSel);
+				if (acct != nil) {
+					id activeSf = orig_ams_storefront(acct, sfSel);
+					if ([activeSf isKindOfClass:[NSString class]] && rw_storefront_is_valid((NSString *)activeSf)) {
+						rw_learn_storefront((NSString *)activeSf, true);
+						t_in_sf_resolve--;
+						return (NSString *)activeSf;
+					}
+				}
+			}
+		}
+		t_in_sf_resolve--;
+	}
+	return rw_current_storefront();
+}
+
+static bool
+rw_account_is_local(id acct)
+{
+	if (acct == nil) {
+		return false;
+	}
+	SEL localSel = sel_registerName("ams_isLocalAccount");
+	if ([acct respondsToSelector:localSel]) {
+		return ((BOOL (*)(id, SEL))objc_msgSend)(acct, localSel) != NO;
+	}
+	return false;
+}
+
 static id
 hook_ams_storefront(id self, SEL _cmd)
 {
 	id was = orig_ams_storefront != NULL ? orig_ams_storefront(self, _cmd) : nil;
-	return was != nil ? was : g_storefront;
+	if ([was isKindOfClass:[NSString class]] && rw_storefront_is_valid((NSString *)was)) {
+		if (!rw_account_is_local(self)) {
+			rw_learn_storefront((NSString *)was, true);
+		}
+		return was;
+	}
+	return rw_resolve_active_or_current_storefront();
 }
 
 static id (*orig_ams_storefront_media)(id, SEL, id);
@@ -5684,7 +5812,13 @@ static id
 hook_ams_storefront_media(id self, SEL _cmd, id mediaType)
 {
 	id was = orig_ams_storefront_media != NULL ? orig_ams_storefront_media(self, _cmd, mediaType) : nil;
-	return was != nil ? was : g_storefront;
+	if ([was isKindOfClass:[NSString class]] && rw_storefront_is_valid((NSString *)was)) {
+		if (!rw_account_is_local(self)) {
+			rw_learn_storefront((NSString *)was, true);
+		}
+		return was;
+	}
+	return rw_resolve_active_or_current_storefront();
 }
 
 static id (*orig_cached_storefront)(id, SEL);
@@ -5692,7 +5826,10 @@ static id
 hook_cached_storefront(id self, SEL _cmd)
 {
 	id was = orig_cached_storefront != NULL ? orig_cached_storefront(self, _cmd) : nil;
-	return was != nil ? was : g_storefront;
+	if ([was isKindOfClass:[NSString class]] && rw_storefront_is_valid((NSString *)was)) {
+		return was;
+	}
+	return rw_resolve_active_or_current_storefront();
 }
 
 static id (*orig_bag_storefront_fixed)(id, SEL, id);
@@ -5700,7 +5837,10 @@ static id
 hook_bag_storefront_fixed(id self, SEL _cmd, id mediaType)
 {
 	id was = orig_bag_storefront_fixed != NULL ? orig_bag_storefront_fixed(self, _cmd, mediaType) : nil;
-	return was != nil ? was : g_storefront;
+	if ([was isKindOfClass:[NSString class]] && rw_storefront_is_valid((NSString *)was)) {
+		return was;
+	}
+	return rw_resolve_active_or_current_storefront();
 }
 
 static id (*orig_bag_storefront_active)(id, SEL, id);
@@ -5708,7 +5848,10 @@ static id
 hook_bag_storefront_active(id self, SEL _cmd, id mediaType)
 {
 	id was = orig_bag_storefront_active != NULL ? orig_bag_storefront_active(self, _cmd, mediaType) : nil;
-	return was != nil ? was : g_storefront;
+	if ([was isKindOfClass:[NSString class]] && rw_storefront_is_valid((NSString *)was)) {
+		return was;
+	}
+	return rw_resolve_active_or_current_storefront();
 }
 
 /* Deadlock & compatibility guards */
@@ -5885,6 +6028,7 @@ hook_asd_start_purchase(id self, SEL _cmd, id purchase, id handler)
 
 static NSString *rw_anisette_configured_url(void);
 static void rw_dd_capture_purchase_bag(id bag);
+static void rw_dd_capture_purchase_account(id acct);
 
 static id (*orig_ams_encode_purchase)(id, SEL);
 static id
@@ -5907,7 +6051,11 @@ hook_ams_encode_purchase(id self, SEL _cmd)
 	if (info != nil) {
 		SEL acctSel = sel_registerName("account");
 		if ([info respondsToSelector:acctSel]) {
-			has_acct = (((id (*)(id, SEL))objc_msgSend)(info, acctSel) != nil) ? 1 : 0;
+			id acctObj = ((id (*)(id, SEL))objc_msgSend)(info, acctSel);
+			has_acct = (acctObj != nil) ? 1 : 0;
+			if (acctObj != nil) {
+				rw_dd_capture_purchase_account(acctObj);
+			}
 		}
 		SEL freeSel = sel_registerName("isFree");
 		if ([info respondsToSelector:freeSel]) {
@@ -6040,10 +6188,48 @@ static NSString *rw_anisette_configured_url(void);
  * x-apple-age-area-compliance-id), cookies, and HTTP body verbatim on a mutableCopy.
  */
 static volatile int g_auth_native_log_cnt = 0;
+static volatile int64_t g_auth_native_fast_429_until_ms = 0LL;
+
+static bool
+rw_is_http_429_result_or_error(id result, id error)
+{
+	if (result != nil) {
+		if ([result isKindOfClass:[NSHTTPURLResponse class]] &&
+		    [(NSHTTPURLResponse *)result statusCode] == 429) {
+			return true;
+		}
+		if ([result respondsToSelector:@selector(response)]) {
+			id r = ((id (*)(id, SEL))objc_msgSend)(result, @selector(response));
+			if ([r isKindOfClass:[NSHTTPURLResponse class]] &&
+			    [(NSHTTPURLResponse *)r statusCode] == 429) {
+				return true;
+			}
+		}
+	}
+	if ([error isKindOfClass:[NSError class]]) {
+		NSError *nerr = (NSError *)error;
+		if (nerr.code == 429) {
+			return true;
+		}
+		id scObj = nerr.userInfo[@"AMSStatusCode"];
+		if ([scObj isKindOfClass:[NSNumber class]] && [(NSNumber *)scObj integerValue] == 429) {
+			return true;
+		}
+		NSString *desc = nerr.description;
+		if (desc != nil && ([desc containsString:@"Status Code: 429"] ||
+		    [desc containsString:@"statusCode: 429"] || [desc containsString:@"status=429"])) {
+			return true;
+		}
+	}
+	return false;
+}
 
 static id
-rw_rewrite_accountsd_auth_request(id req)
+rw_rewrite_accountsd_auth_request_ex(id req, bool *didRewriteFastOut)
 {
+	if (didRewriteFastOut != NULL) {
+		*didRewriteFastOut = false;
+	}
 	if (!g_is_accountsd || req == nil || ![req isKindOfClass:[NSURLRequest class]]) {
 		return req;
 	}
@@ -6067,6 +6253,12 @@ rw_rewrite_accountsd_auth_request(id req)
 	rw_auth_native_mode_t effMode = rw_auth_native_should_rewrite(
 	    g_is_accountsd, true, rawMode, method.UTF8String, host.UTF8String, path.UTF8String);
 	if (effMode == RW_AUTH_NATIVE_FAST) {
+		int64_t cooldownUntil = __atomic_load_n(&g_auth_native_fast_429_until_ms, __ATOMIC_ACQUIRE);
+		if (cooldownUntil > 0LL && rw_monotonic_ms() < cooldownUntil) {
+			effMode = RW_AUTH_NATIVE_ITUNES_UA;
+		}
+	}
+	if (effMode == RW_AUTH_NATIVE_FAST) {
 		NSURLComponents *comps = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
 		if (comps == nil) {
 			return req;
@@ -6081,6 +6273,9 @@ rw_rewrite_accountsd_auth_request(id req)
 			return req;
 		}
 		mreq.URL = newURL;
+		if (didRewriteFastOut != NULL) {
+			*didRewriteFastOut = true;
+		}
 		if (__atomic_load_n(&g_auth_native_log_cnt, __ATOMIC_RELAXED) < 4 &&
 		    __atomic_fetch_add(&g_auth_native_log_cnt, 1, __ATOMIC_RELAXED) < 4) {
 			rw_log("unixnu_auth[accountsd]: auth_native mode=fast path=/auth/v1/native -> /auth/v1/native/fast\n");
@@ -6093,8 +6288,8 @@ rw_rewrite_accountsd_auth_request(id req)
 			return req;
 		}
 		[mreq setValue:@RW_AUTH_NATIVE_ITUNES_UA_STR forHTTPHeaderField:@"User-Agent"];
-		if (__atomic_load_n(&g_auth_native_log_cnt, __ATOMIC_RELAXED) < 4 &&
-		    __atomic_fetch_add(&g_auth_native_log_cnt, 1, __ATOMIC_RELAXED) < 4) {
+		if (__atomic_load_n(&g_auth_native_log_cnt, __ATOMIC_RELAXED) < 8 &&
+		    __atomic_fetch_add(&g_auth_native_log_cnt, 1, __ATOMIC_RELAXED) < 8) {
 			rw_log("unixnu_auth[accountsd]: auth_native mode=itunes-ua path=/auth/v1/native ua=iTunes/12.13\n");
 		}
 		return mreq;
@@ -6102,39 +6297,95 @@ rw_rewrite_accountsd_auth_request(id req)
 	return req;
 }
 
+static id
+rw_rewrite_accountsd_auth_request(id req)
+{
+	return rw_rewrite_accountsd_auth_request_ex(req, NULL);
+}
+
 static void rw_dd_capture_request_headers(id req);
 static void rw_dd_capture_response_cookies(id result);
+static void rw_dd_try_rescue_buy_http500(NSURL *u, id result, id error, void (^origDone)(id, id));
 
 /* Capture storefront apiToken (non-accountsd) or rewrite accountsd /auth/v1/native on AMSURLSession */
 static __thread int t_in_ams_sess_create = 0;
 
 static void
-rw_prepare_ams_sess_args(id req, id h2, id __autoreleasing *effReqOut, id __autoreleasing *effH2Out)
+rw_prepare_ams_sess_args(id sess, id req, id h2, id __autoreleasing *effReqOut, id __autoreleasing *effH2Out)
 {
 	*effReqOut = req;
 	*effH2Out = h2;
 	if (g_is_accountsd) {
-		*effReqOut = rw_rewrite_accountsd_auth_request(req);
+		bool didFast = false;
+		*effReqOut = rw_rewrite_accountsd_auth_request_ex(req, &didFast);
+		if (didFast && h2 != nil && [req isKindOfClass:[NSURLRequest class]]) {
+			NSURLRequest *origReqCopy = [(NSURLRequest *)req copy];
+			void (^origDone)(id, id) = [(void (^)(id, id))h2 copy];
+			__weak id weakSess = sess;
+			void (^wrappedFast)(id, id) = ^(id result, id error) {
+				if (rw_is_http_429_result_or_error(result, error)) {
+					__atomic_store_n(&g_auth_native_fast_429_until_ms,
+					    rw_monotonic_ms() + 300000LL, __ATOMIC_RELEASE);
+					id strongSess = weakSess;
+					NSMutableURLRequest *retryReq = [origReqCopy mutableCopy];
+					SEL dtpSel = sel_registerName("dataTaskPromiseWithRequest:");
+					SEL finSel = sel_registerName("addFinishBlock:");
+					if (strongSess != nil && retryReq != nil &&
+					    [strongSess respondsToSelector:dtpSel]) {
+						[retryReq setValue:@RW_AUTH_NATIVE_ITUNES_UA_STR
+						    forHTTPHeaderField:@"User-Agent"];
+						t_in_ams_sess_create++;
+						id prom = ((id (*)(id, SEL, id))objc_msgSend)(
+						    strongSess, dtpSel, retryReq);
+						t_in_ams_sess_create--;
+						if (prom != nil && [prom respondsToSelector:finSel]) {
+							rw_log("unixnu_auth[accountsd]: /auth/v1/native/fast HTTP 429 -> instant retry via /auth/v1/native (itunes-ua, 300s cooldown)\n");
+							void (^finBlk)(id, id) = ^(id retryRes, id retryErr) {
+								if (retryRes != nil && retryErr == nil) {
+									origDone(retryRes, nil);
+								} else {
+									origDone(retryRes != nil ? retryRes : result,
+									    retryErr != nil ? retryErr : error);
+								}
+							};
+							((void (*)(id, SEL, id))objc_msgSend)(prom, finSel, finBlk);
+							return;
+						}
+					}
+					rw_log("unixnu_auth[accountsd]: /auth/v1/native/fast HTTP 429 -> 300s itunes-ua cooldown armed\n");
+				}
+				origDone(result, error);
+			};
+			*effH2Out = wrappedFast;
+		}
 		return;
 	}
 	NSURL *u = [req respondsToSelector:@selector(URL)] ? ((NSURL *(*)(id, SEL))objc_msgSend)(req, @selector(URL)) : nil;
 	NSString *us = u.absoluteString;
 	bool want_api_tok = (us != nil && [us containsString:@"apiToken"]);
 	bool want_dd_cap = false;
+	bool is_buy_prod = false;
 	if (g_is_appstored) {
 		rw_dd_capture_request_headers(req);
 		NSString *host = u.host;
+		NSString *path = u.path;
 		if (host != nil && rw_dd_cookie_host_allowed(host.UTF8String)) {
 			want_dd_cap = true;
 		}
+		if (host != nil && path != nil &&
+		    rw_dd_is_buy_host(host.UTF8String) &&
+		    [path isEqualToString:@"/WebObjects/MZBuy.woa/wa/buyProduct"]) {
+			is_buy_prod = true;
+		}
 	}
-	if ((want_api_tok || want_dd_cap) && h2 != nil) {
+	if ((want_api_tok || want_dd_cap || is_buy_prod) && h2 != nil) {
 		if (want_api_tok) {
 			pthread_mutex_lock(&g_token_mu);
 			__atomic_fetch_add(&g_api_token_inflight, 1, __ATOMIC_ACQ_REL);
 			pthread_mutex_unlock(&g_token_mu);
 		}
 		void (^origDone)(id, id) = [(void (^)(id, id))h2 copy];
+		NSURL *reqURLCopy = [u copy];
 		__block int32_t tok_done = 0;
 		void (^wrapped)(id, id) = ^(id result, id error) {
 			if (want_api_tok) {
@@ -6162,6 +6413,39 @@ rw_prepare_ams_sess_args(id req, id h2, id __autoreleasing *effReqOut, id __auto
 			if (want_dd_cap && result != nil) {
 				rw_dd_capture_response_cookies(result);
 			}
+			if (is_buy_prod && rw_anisette_configured_url() != nil) {
+				long buyHttpSt = 0L;
+				if (result != nil && [result respondsToSelector:@selector(response)]) {
+					id r = ((id (*)(id, SEL))objc_msgSend)(result, @selector(response));
+					if ([r isKindOfClass:[NSHTTPURLResponse class]]) {
+						buyHttpSt = (long)[(NSHTTPURLResponse *)r statusCode];
+					}
+				}
+				bool is500 = (buyHttpSt >= 500L);
+				if (!is500 && [error isKindOfClass:[NSError class]]) {
+					NSError *nerr = (NSError *)error;
+					id scObj = nerr.userInfo[@"AMSStatusCode"];
+					if ([scObj isKindOfClass:[NSNumber class]]) {
+						if ([(NSNumber *)scObj integerValue] >= 500) {
+							is500 = true;
+						}
+					} else if ([nerr.domain isEqualToString:@"AMSErrorDomain"] &&
+					    nerr.code == 301L && buyHttpSt == 0L) {
+						NSString *desc = nerr.description;
+						if (desc == nil || [desc containsString:@"500"] || [desc containsString:@"ServerError"]) {
+							is500 = true;
+						}
+					}
+				}
+				if (is500) {
+					dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+						@autoreleasepool {
+							rw_dd_try_rescue_buy_http500(reqURLCopy, result, error, origDone);
+						}
+					});
+					return;
+				}
+			}
 			origDone(result, error);
 		};
 		*effH2Out = wrapped;
@@ -6181,7 +6465,7 @@ hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp, id activity, 
 	}
 	id effReq = req;
 	id effH2 = h2;
-	rw_prepare_ams_sess_args(req, h2, &effReq, &effH2);
+	rw_prepare_ams_sess_args(self, req, h2, &effReq, &effH2);
 	t_in_ams_sess_create++;
 	orig_sess_create(self, _cmd, effReq, sp, activity, h1, effH2);
 	t_in_ams_sess_create--;
@@ -6200,7 +6484,7 @@ hook_sess_create4(id self, SEL _cmd, id req, id activity, id h1, id h2)
 	}
 	id effReq = req;
 	id effH2 = h2;
-	rw_prepare_ams_sess_args(req, h2, &effReq, &effH2);
+	rw_prepare_ams_sess_args(self, req, h2, &effReq, &effH2);
 	t_in_ams_sess_create++;
 	orig_sess_create4(self, _cmd, effReq, activity, h1, effH2);
 	t_in_ams_sess_create--;
@@ -6823,6 +7107,82 @@ rw_cfstring_to_cstr(CFStringRef key, char *buf, size_t cap)
 	return CFStringGetCString(key, buf, (CFIndex)cap, kCFStringEncodingUTF8) ? true : false;
 }
 
+static uint32_t g_disk_usage_fix_log_cnt = 0;
+
+static unsigned long long
+rw_compute_fixed_total_disk_cap(void)
+{
+	CFTypeRef du = MGCopyAnswer(CFSTR("DiskUsage"));
+	if (du == NULL) {
+		return 0ULL;
+	}
+	unsigned long long fixed = 0ULL;
+	if (CFGetTypeID(du) == CFDictionaryGetTypeID()) {
+		NSDictionary *d = (__bridge NSDictionary *)du;
+		id td = d[@"TotalDiskCapacity"];
+		id tdata = d[@"TotalDataCapacity"];
+		id tsys = d[@"TotalSystemCapacity"];
+		if ([td isKindOfClass:[NSNumber class]] && [tdata isKindOfClass:[NSNumber class]]) {
+			unsigned long long diskCap = [td unsignedLongLongValue];
+			unsigned long long dataCap = [tdata unsignedLongLongValue];
+			unsigned long long sysCap = [tsys isKindOfClass:[NSNumber class]]
+			    ? [tsys unsignedLongLongValue] : 0ULL;
+			if (dataCap > 0ULL && diskCap > 0ULL && diskCap < dataCap) {
+				fixed = dataCap + (sysCap > 0ULL ? sysCap : diskCap);
+			}
+		}
+	}
+	CFRelease(du);
+	return fixed;
+}
+
+static CFTypeRef
+rw_normalize_preferences_mg_answer(CFStringRef key, CFTypeRef ans)
+{
+	if (ans == NULL || !g_is_preferences || key == NULL) {
+		return ans;
+	}
+	char kbuf[64];
+	if (!rw_cfstring_to_cstr(key, kbuf, sizeof(kbuf))) {
+		return ans;
+	}
+	if (strcmp(kbuf, "DiskUsage") == 0 && CFGetTypeID(ans) == CFDictionaryGetTypeID()) {
+		NSDictionary *origDict = (__bridge NSDictionary *)ans;
+		id totalDiskObj = origDict[@"TotalDiskCapacity"];
+		id totalDataObj = origDict[@"TotalDataCapacity"];
+		id totalSysObj = origDict[@"TotalSystemCapacity"];
+		if ([totalDiskObj isKindOfClass:[NSNumber class]] &&
+		    [totalDataObj isKindOfClass:[NSNumber class]]) {
+			unsigned long long diskCap = [totalDiskObj unsignedLongLongValue];
+			unsigned long long dataCap = [totalDataObj unsignedLongLongValue];
+			unsigned long long sysCap = [totalSysObj isKindOfClass:[NSNumber class]]
+			    ? [totalSysObj unsignedLongLongValue] : 0ULL;
+			if (dataCap > 0ULL && diskCap > 0ULL && diskCap < dataCap) {
+				unsigned long long fixedDiskCap = dataCap + (sysCap > 0ULL ? sysCap : diskCap);
+				NSMutableDictionary *mut = [origDict mutableCopy];
+				mut[@"TotalDiskCapacity"] = @(fixedDiskCap);
+				if (__atomic_fetch_add(&g_disk_usage_fix_log_cnt, 1, __ATOMIC_RELAXED) < 8) {
+					rw_log("unixnu_auth[Preferences]: fixed DiskUsage TotalDiskCapacity %llu -> %llu\n",
+					    diskCap, fixedDiskCap);
+				}
+				CFRelease(ans);
+				return (__bridge_retained CFTypeRef)mut;
+			}
+		}
+	} else if (strcmp(kbuf, "TotalDiskCapacity") == 0 && CFGetTypeID(ans) == CFNumberGetTypeID()) {
+		unsigned long long cur = [(__bridge NSNumber *)ans unsignedLongLongValue];
+		unsigned long long fixed = rw_compute_fixed_total_disk_cap();
+		if (fixed > cur) {
+			if (__atomic_fetch_add(&g_disk_usage_fix_log_cnt, 1, __ATOMIC_RELAXED) < 8) {
+				rw_log("unixnu_auth[Preferences]: fixed TotalDiskCapacity %llu -> %llu\n", cur, fixed);
+			}
+			CFRelease(ans);
+			return (__bridge_retained CFTypeRef)@(fixed);
+		}
+	}
+	return ans;
+}
+
 static CFTypeRef
 hook_MGCopyAnswer(CFStringRef key)
 {
@@ -6857,7 +7217,90 @@ hook_MGCopyAnswer(CFStringRef key)
 			}
 		}
 	}
-	return MGCopyAnswer(key);
+	CFTypeRef ans = MGCopyAnswer(key);
+	ans = rw_normalize_preferences_mg_answer(key, ans);
+	if ((g_is_appstore || g_is_appstored || g_is_installd ||
+	     g_is_preferences || g_is_appleaccountd || g_is_accountsd || g_is_akd) && key != NULL) {
+		char kbuf[64];
+		if (rw_cfstring_to_cstr(key, kbuf, sizeof(kbuf)) &&
+		    strcmp(kbuf, "SerialNumber") == 0 &&
+		    (ans == NULL || (CFGetTypeID(ans) == CFStringGetTypeID() && CFStringGetLength((CFStringRef)ans) == 0))) {
+			if (ans != NULL) CFRelease(ans);
+			NSString *srl = rw_get_aligned_serial_number();
+			return CFStringCreateWithCString(kCFAllocatorDefault,
+			    srl.UTF8String ? srl.UTF8String : RW_FALLBACK_SERIAL_NUMBER, kCFStringEncodingUTF8);
+		}
+	}
+	if (ans == NULL && key != NULL) {
+		char kbuf[64];
+		if (rw_cfstring_to_cstr(key, kbuf, sizeof(kbuf)) &&
+		    strcmp(kbuf, "HardwarePlatform") == 0) {
+			return CFStringCreateCopy(kCFAllocatorDefault, CFSTR("t8142"));
+		}
+	}
+	return ans;
+}
+
+static CFTypeRef
+hook_MGCopyAnswerWithError(CFStringRef key, int *outError)
+{
+	CFTypeRef ans = MGCopyAnswerWithError(key, outError);
+	ans = rw_normalize_preferences_mg_answer(key, ans);
+	if ((g_is_appstore || g_is_appstored || g_is_installd ||
+	     g_is_preferences || g_is_appleaccountd || g_is_accountsd || g_is_akd) && key != NULL) {
+		char kbuf[64];
+		if (rw_cfstring_to_cstr(key, kbuf, sizeof(kbuf)) &&
+		    strcmp(kbuf, "SerialNumber") == 0 &&
+		    (ans == NULL || (CFGetTypeID(ans) == CFStringGetTypeID() && CFStringGetLength((CFStringRef)ans) == 0))) {
+			if (ans != NULL) CFRelease(ans);
+			if (outError != NULL) *outError = 0;
+			NSString *srl = rw_get_aligned_serial_number();
+			return CFStringCreateWithCString(kCFAllocatorDefault,
+			    srl.UTF8String ? srl.UTF8String : RW_FALLBACK_SERIAL_NUMBER, kCFStringEncodingUTF8);
+		}
+	}
+	return ans;
+}
+
+static CFDictionaryRef
+hook_MGCopyMultipleAnswers(CFArrayRef keys, CFDictionaryRef options)
+{
+	CFDictionaryRef ans = MGCopyMultipleAnswers(keys, options);
+	if (ans == NULL || !g_is_preferences || CFGetTypeID(ans) != CFDictionaryGetTypeID()) {
+		return ans;
+	}
+	NSDictionary *orig = (__bridge NSDictionary *)ans;
+	id du = orig[@"DiskUsage"];
+	id tdc = orig[@"TotalDiskCapacity"];
+	if (du == nil && tdc == nil) {
+		return ans;
+	}
+	NSMutableDictionary *mut = [orig mutableCopy];
+	bool changed = false;
+	if ([du isKindOfClass:[NSDictionary class]]) {
+		CFRetain((__bridge CFTypeRef)du);
+		CFTypeRef fixedDu = rw_normalize_preferences_mg_answer(CFSTR("DiskUsage"), (__bridge CFTypeRef)du);
+		if (fixedDu != NULL) {
+			NSDictionary *fd = (__bridge_transfer NSDictionary *)fixedDu;
+			if (fd != du) {
+				mut[@"DiskUsage"] = fd;
+				changed = true;
+			}
+		}
+	}
+	if ([tdc isKindOfClass:[NSNumber class]]) {
+		unsigned long long cur = [(NSNumber *)tdc unsignedLongLongValue];
+		unsigned long long fixed = rw_compute_fixed_total_disk_cap();
+		if (fixed > cur) {
+			mut[@"TotalDiskCapacity"] = @(fixed);
+			changed = true;
+		}
+	}
+	if (!changed) {
+		return ans;
+	}
+	CFRelease(ans);
+	return (__bridge_retained CFDictionaryRef)mut;
 }
 
 static Boolean
@@ -6899,14 +7342,86 @@ hook_MGGetSInt64Answer(CFStringRef key, SInt64 defaultVal)
 			return (SInt64)i64v;
 		}
 	}
-	return MGGetSInt64Answer(key, defaultVal);
+	SInt64 v = MGGetSInt64Answer(key, defaultVal);
+	if (g_is_preferences && key != NULL) {
+		char kbuf[64];
+		if (rw_cfstring_to_cstr(key, kbuf, sizeof(kbuf)) &&
+		    strcmp(kbuf, "TotalDiskCapacity") == 0) {
+			unsigned long long fixed = rw_compute_fixed_total_disk_cap();
+			if (fixed > (unsigned long long)(v > 0 ? v : 0)) {
+				return (SInt64)fixed;
+			}
+		}
+	}
+	return v;
 }
 
 #if TARGET_OS_IPHONE
+extern "C" void AudioServicesPlaySystemSoundWithCompletion(uint32_t inSystemSoundID, void (^inCompletionBlock)(void));
+extern "C" void AudioServicesPlayAlertSoundWithCompletion(uint32_t inSystemSoundID, void (^inCompletionBlock)(void));
+
+static void
+hook_AudioServicesPlaySystemSoundWithCompletion(uint32_t inSystemSoundID, void (^inCompletionBlock)(void))
+{
+	if (!g_is_payment_angel || inCompletionBlock == nil) {
+		AudioServicesPlaySystemSoundWithCompletion(inSystemSoundID, inCompletionBlock);
+		return;
+	}
+	rw_log("unixnu_auth[ServicesPaymentAngel]: AudioServicesPlaySystemSoundWithCompletion(id=%u) watchdog armed (500ms)\n",
+	    inSystemSoundID);
+	void (^cb)(void) = [inCompletionBlock copy];
+	__block int32_t fired = 0;
+	void (^wrapped)(void) = ^{
+		if (__atomic_exchange_n(&fired, 1, __ATOMIC_ACQ_REL) == 0) {
+			cb();
+		}
+	};
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(500LL * NSEC_PER_MSEC)),
+	    dispatch_get_main_queue(), ^{
+		if (__atomic_exchange_n(&fired, 1, __ATOMIC_ACQ_REL) == 0) {
+			rw_log("unixnu_auth[ServicesPaymentAngel]: AudioServices system-sound watchdog fired completion (id=%u)\n",
+			    inSystemSoundID);
+			cb();
+		}
+	});
+	AudioServicesPlaySystemSoundWithCompletion(inSystemSoundID, wrapped);
+}
+
+static void
+hook_AudioServicesPlayAlertSoundWithCompletion(uint32_t inSystemSoundID, void (^inCompletionBlock)(void))
+{
+	if (!g_is_payment_angel || inCompletionBlock == nil) {
+		AudioServicesPlayAlertSoundWithCompletion(inSystemSoundID, inCompletionBlock);
+		return;
+	}
+	rw_log("unixnu_auth[ServicesPaymentAngel]: AudioServicesPlayAlertSoundWithCompletion(id=%u) watchdog armed (500ms)\n",
+	    inSystemSoundID);
+	void (^cb)(void) = [inCompletionBlock copy];
+	__block int32_t fired = 0;
+	void (^wrapped)(void) = ^{
+		if (__atomic_exchange_n(&fired, 1, __ATOMIC_ACQ_REL) == 0) {
+			cb();
+		}
+	};
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(500LL * NSEC_PER_MSEC)),
+	    dispatch_get_main_queue(), ^{
+		if (__atomic_exchange_n(&fired, 1, __ATOMIC_ACQ_REL) == 0) {
+			rw_log("unixnu_auth[ServicesPaymentAngel]: AudioServices alert-sound watchdog fired completion (id=%u)\n",
+			    inSystemSoundID);
+			cb();
+		}
+	});
+	AudioServicesPlayAlertSoundWithCompletion(inSystemSoundID, wrapped);
+}
+
 DYLD_INTERPOSE(hook_MGCopyAnswer, MGCopyAnswer);
+DYLD_INTERPOSE(hook_MGCopyAnswerWithError, MGCopyAnswerWithError);
+DYLD_INTERPOSE(hook_MGCopyMultipleAnswers, MGCopyMultipleAnswers);
 DYLD_INTERPOSE(hook_MGGetBoolAnswer, MGGetBoolAnswer);
 DYLD_INTERPOSE(hook_MGGetSInt32Answer, MGGetSInt32Answer);
 DYLD_INTERPOSE(hook_MGGetSInt64Answer, MGGetSInt64Answer);
+DYLD_INTERPOSE(hook_AudioServicesPlaySystemSoundWithCompletion, AudioServicesPlaySystemSoundWithCompletion);
+DYLD_INTERPOSE(hook_AudioServicesPlayAlertSoundWithCompletion, AudioServicesPlayAlertSoundWithCompletion);
 #endif
 
 static id (*orig_mi_check_caps)(id, SEL, id, id, NSError *__autoreleasing *);
@@ -6922,9 +7437,49 @@ hook_mi_check_caps(id self, SEL _cmd, id caps, id options, NSError *__autoreleas
 	return orig_mi_check_caps != NULL ? orig_mi_check_caps(self, _cmd, caps, options, error) : nil;
 }
 
+static id (*orig_ams_hardware_platform)(id, SEL);
+static id
+hook_ams_hardware_platform(id self, SEL _cmd)
+{
+	id res = (orig_ams_hardware_platform != NULL) ? orig_ams_hardware_platform(self, _cmd) : nil;
+	if ([res isKindOfClass:[NSString class]] && [(NSString *)res length] > 0) {
+		return res;
+	}
+	return @"t8142";
+}
+
+static NSString *(*orig_ams_serial_number)(id, SEL);
+static NSString *
+hook_ams_serial_number(id self, SEL _cmd)
+{
+	NSString *(*orig_fn)(id, SEL) = __atomic_load_n(&orig_ams_serial_number, __ATOMIC_ACQUIRE);
+	NSString *sn = orig_fn != NULL ? orig_fn(self, _cmd) : nil;
+	if (![sn isKindOfClass:[NSString class]] || sn.length == 0) {
+		return rw_get_aligned_serial_number();
+	}
+	return sn;
+}
+
 static void
 install_store_compat_mg_hooks(void)
 {
+	static bool ams_hw_done = false;
+	static bool ams_sn_done = false;
+	if (objc_getClass("AMSDevice") != Nil) {
+		if (!__atomic_load_n(&ams_hw_done, __ATOMIC_ACQUIRE)) {
+			if (rw_hook_method("AMSDevice", "hardwarePlatform", true,
+			    (IMP)hook_ams_hardware_platform, (IMP *)&orig_ams_hardware_platform)) {
+				__atomic_store_n(&ams_hw_done, true, __ATOMIC_RELEASE);
+			}
+		}
+		if (!__atomic_load_n(&ams_sn_done, __ATOMIC_ACQUIRE) &&
+		    (g_is_appstore || g_is_appstored || g_is_installd)) {
+			if (rw_hook_method("AMSDevice", "serialNumber", true,
+			    (IMP)hook_ams_serial_number, (IMP *)&orig_ams_serial_number)) {
+				__atomic_store_n(&ams_sn_done, true, __ATOMIC_RELEASE);
+			}
+		}
+	}
 	if (!g_is_appstore && !g_is_appstored && !g_is_installd) {
 		return;
 	}
@@ -7181,6 +7736,11 @@ rw_fetch_anisette_headers_ex(bool include_gsa_meta)
 	}
 	if (out[@"X-Apple-I-MD-RINFO"] == nil) {
 		out[@"X-Apple-I-MD-RINFO"] = [NSString stringWithFormat:@"%llu", (unsigned long long)RW_ANISETTE_DEFAULT_RINFO];
+	}
+	id srlIn = out[@"X-Apple-I-SRL-NO"];
+	if ([srlIn isKindOfClass:[NSString class]] && [(NSString *)srlIn length] >= 8u &&
+	    ![(NSString *)srlIn isEqualToString:@"0"]) {
+		rw_note_aligned_serial_number((NSString *)srlIn);
 	}
 	return out;
 }
@@ -7532,27 +8092,50 @@ static int64_t g_gsa_id_cache_ts_ms = 0LL;
 static int64_t g_ani_reprov_last_ms = 0LL;
 static uint32_t g_ani_reprov_log_cnt = 0;
 
+static int64_t g_ani_reprov_win_start_ms = 0LL;
+static uint32_t g_ani_reprov_win_cnt = 0u;
+
 static bool
 rw_trigger_anisette_reprovision(const char *reason)
 {
 	int64_t now_ms = rw_monotonic_ms();
 	int64_t last_ms = __atomic_load_n(&g_ani_reprov_last_ms, __ATOMIC_ACQUIRE);
+	/* Wave 14 circuit-breaker: if akd calls eraseAnisette again inside the 15 s
+	 * cooldown or more than twice within 60 s, return false so akd breaks out
+	 * cleanly instead of spinning in an infinite SRP reprovisioning loop. */
 	if (!rw_anisette_reprov_cooldown_allow(now_ms, last_ms, 15000LL)) {
-		return rw_fetch_anisette_headers() != nil;
+		if (__atomic_fetch_add(&g_ani_reprov_log_cnt, 1, __ATOMIC_RELAXED) < 24) {
+			rw_log("unixnu_auth[%s]: Anisette /reprovision (%s) -> circuit-open (cooldown)\n",
+			    g_proc, reason != NULL ? reason : "sync");
+		}
+		return false;
+	}
+	int64_t win_start = __atomic_load_n(&g_ani_reprov_win_start_ms, __ATOMIC_ACQUIRE);
+	if (win_start == 0LL || (now_ms - win_start) >= 60000LL || now_ms < win_start) {
+		__atomic_store_n(&g_ani_reprov_win_start_ms, now_ms, __ATOMIC_RELEASE);
+		__atomic_store_n(&g_ani_reprov_win_cnt, 0u, __ATOMIC_RELEASE);
+	}
+	if (__atomic_load_n(&g_ani_reprov_win_cnt, __ATOMIC_ACQUIRE) >= 2u) {
+		if (__atomic_fetch_add(&g_ani_reprov_log_cnt, 1, __ATOMIC_RELAXED) < 24) {
+			rw_log("unixnu_auth[%s]: Anisette /reprovision (%s) -> circuit-open (max=2/60s)\n",
+			    g_proc, reason != NULL ? reason : "sync");
+		}
+		return false;
 	}
 	if (!__atomic_compare_exchange_n(&g_ani_reprov_last_ms, &last_ms, now_ms,
 	        false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-		return rw_fetch_anisette_headers() != nil;
+		return false;
 	}
+	__atomic_fetch_add(&g_ani_reprov_win_cnt, 1u, __ATOMIC_RELAXED);
 	long st = 0;
 	NSData *resp = rw_anisette_loopback_req(@"GET", @"/reprovision", nil, nil, &st);
 	bool ok = (st == 200 && resp != nil && resp.length > 0);
 	__atomic_store_n(&g_gsa_id_cache_ts_ms, 0LL, __ATOMIC_RELEASE);
-	if (__atomic_fetch_add(&g_ani_reprov_log_cnt, 1, __ATOMIC_RELAXED) < 12) {
+	if (__atomic_fetch_add(&g_ani_reprov_log_cnt, 1, __ATOMIC_RELAXED) < 24) {
 		rw_log("unixnu_auth[%s]: Anisette /reprovision (%s) -> status=%ld ok=%d\n",
 		    g_proc, reason != NULL ? reason : "sync", st, ok ? 1 : 0);
 	}
-	return ok || (rw_fetch_anisette_headers() != nil);
+	return ok;
 }
 
 /* AKNativeAnisetteService hooks (inside akd) */
@@ -7880,11 +8463,8 @@ hook_svc_erase_dev(id self, SEL _cmd, id device, void (^completion)(BOOL, NSErro
 				cb(YES, nil);
 				return;
 			}
-			if (orig_svc_erase_dev != NULL) {
-				orig_svc_erase_dev(self, _cmd, device, cb);
-			} else {
-				cb(NO, nil);
-			}
+			NSError *err = [NSError errorWithDomain:@"AKAnisetteError" code:-8004 userInfo:nil];
+			cb(NO, err);
 		});
 		return;
 	}
@@ -8299,11 +8879,8 @@ hook_apc_erase_comp(id self, SEL _cmd, void (^completion)(BOOL, NSError *))
 				cb(YES, nil);
 				return;
 			}
-			if (orig_apc_erase_comp != NULL) {
-				orig_apc_erase_comp(self, _cmd, cb);
-			} else {
-				cb(NO, nil);
-			}
+			NSError *err = [NSError errorWithDomain:@"AKAnisetteError" code:-8004 userInfo:nil];
+			cb(NO, err);
 		});
 		return;
 	}
@@ -9115,13 +9692,58 @@ static pthread_mutex_t g_gsa_id_mu = PTHREAD_MUTEX_INITIALIZER;
 static NSString *g_gsa_cached_ci = nil;
 static NSString *g_gsa_cached_did = nil;
 static NSString *g_gsa_cached_lu = nil;
+static NSString *g_gsa_cached_srl = nil;
+
+static void
+rw_note_aligned_serial_number(NSString *srl)
+{
+	if (![srl isKindOfClass:[NSString class]] || srl.length < 8u || srl.length > 32u ||
+	    [srl isEqualToString:@"0"]) {
+		return;
+	}
+	NSString *cp = [srl copy];
+	pthread_mutex_lock(&g_gsa_id_mu);
+	g_gsa_cached_srl = cp;
+	pthread_mutex_unlock(&g_gsa_id_mu);
+}
+
+static NSString *
+rw_get_aligned_serial_number(void)
+{
+	pthread_mutex_lock(&g_gsa_id_mu);
+	NSString *cur = g_gsa_cached_srl;
+	pthread_mutex_unlock(&g_gsa_id_mu);
+	if (cur != nil && cur.length >= 8u) {
+		return cur;
+	}
+	char buf[48] = "";
+	int fd = open(RW_NAC_SERIAL_PERSIST_PATH, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+	if (fd >= 0) {
+		ssize_t n = read(fd, buf, sizeof(buf) - 1u);
+		close(fd);
+		if (n > 0) {
+			buf[n] = '\0';
+			buf[strcspn(buf, "\r\n \t")] = '\0';
+		}
+	}
+	if (strlen(buf) >= 8u && strlen(buf) <= 32u) {
+		NSString *parsed = [NSString stringWithUTF8String:buf];
+		if (parsed.length >= 8u) {
+			rw_note_aligned_serial_number(parsed);
+			return parsed;
+		}
+	}
+	return @RW_FALLBACK_SERIAL_NUMBER;
+}
 static pthread_mutex_t g_gsa_diag_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t g_gsa_diag_lines = 0;
+static volatile int g_gsa_diag_denied = 0;
 
 static void
 rw_gsa_diag_write_line(const char *line, size_t wlen)
 {
-	if (line == NULL || wlen == 0u) {
+	if (line == NULL || wlen == 0u ||
+	    __atomic_load_n(&g_gsa_diag_denied, __ATOMIC_ACQUIRE) != 0) {
 		return;
 	}
 	pthread_mutex_lock(&g_gsa_diag_mu);
@@ -9134,6 +9756,8 @@ rw_gsa_diag_write_line(const char *line, size_t wlen)
 			(void)wr;
 		}
 		close(fd);
+	} else if (errno == EPERM || errno == EACCES) {
+		__atomic_store_n(&g_gsa_diag_denied, 1, __ATOMIC_RELEASE);
 	}
 	pthread_mutex_unlock(&g_gsa_diag_mu);
 }
@@ -9180,6 +9804,9 @@ rw_aa_login_diag_append(const char *tag, const char *ep, long http_st, long plis
 	}
 	size_t wlen = (size_t)n >= sizeof(line) ? (sizeof(line) - 1u) : (size_t)n;
 	rw_gsa_diag_write_line(line, wlen);
+	rw_log("unixnu_auth[%s]: %s ep=%s http=%ld status=%ld nac=%d\n",
+	    g_proc, tag != NULL ? tag : "aa_login",
+	    ep != NULL ? ep : "none", http_st, plist_st, nac_flag);
 }
 
 static void
@@ -9219,6 +9846,7 @@ rw_aa_raw_diag_append(const char *tag, const char *body)
 	}
 	size_t wlen = (size_t)n >= sizeof(line) ? (sizeof(line) - 1u) : (size_t)n;
 	rw_gsa_diag_write_line(line, wlen);
+	rw_log("unixnu_auth[%s]: %s %.280s\n", g_proc, tag != NULL ? tag : "AADiag", body);
 }
 
 static bool
@@ -9322,6 +9950,10 @@ rw_apply_gsa_identity_to_mreq(NSMutableURLRequest *mreq, NSDictionary *hdrs, con
 		}
 		if (gsaLu.length > 0) {
 			[mreq setValue:gsaLu forHTTPHeaderField:@"X-Apple-I-MD-LU"];
+		}
+		NSString *gsaSrl = rw_get_aligned_serial_number();
+		if (gsaSrl.length >= 8u) {
+			[mreq setValue:gsaSrl forHTTPHeaderField:@"X-Apple-I-SRL-NO"];
 		}
 		if (!isIcloud || __atomic_fetch_add(&g_icloud_align_log_cnt, 1u, __ATOMIC_RELAXED) < 20u) {
 			rw_gsa_diag_append(hook_name, reqUrlStr.UTF8String, NULL, 0, 1);
@@ -10024,7 +10656,7 @@ unixnu_sapd_absinthe_sign(NSData *body)
 	int conn_err = 0;
 	NSData *resp = rw_loopback_http_request(8099u, "/absinthe-sign", @"POST",
 	    @{ @"Content-Type": @"application/octet-stream" }, payload,
-	    250, 8000, 65536u, &status, &conn_err);
+	    250, 25000, 65536u, &status, &conn_err);
 	if (status == 200 && resp != nil && resp.length > 0u && resp.length <= 16384u) {
 		rw_cb_ok(&g_sapd_nac_cb_mu, &g_sapd_nac_cb);
 		__atomic_store_n(&g_sapd_alive_until_ms, rw_monotonic_ms() + 5000LL, __ATOMIC_RELEASE);
@@ -10119,6 +10751,8 @@ unixnu_align_webview_request(NSMutableURLRequest *req)
 	if ([md isKindOfClass:[NSString class]] && md.length > 0u) [req setValue:md forHTTPHeaderField:@"X-Apple-I-MD"];
 	if ([mdm isKindOfClass:[NSString class]] && mdm.length > 0u) [req setValue:mdm forHTTPHeaderField:@"X-Apple-I-MD-M"];
 	if ([lu isKindOfClass:[NSString class]] && lu.length > 0u) [req setValue:lu forHTTPHeaderField:@"X-Apple-I-MD-LU"];
+	NSString *srl = rw_get_aligned_serial_number();
+	if (srl.length >= 8u) [req setValue:srl forHTTPHeaderField:@"X-Apple-I-SRL-NO"];
 	if ([rinfo isKindOfClass:[NSString class]] && rinfo.length > 0u) [req setValue:rinfo forHTTPHeaderField:@"X-Apple-I-MD-RINFO"];
 	if ([ci isKindOfClass:[NSString class]] && ci.length > 0u) [req setValue:ci forHTTPHeaderField:@"X-MMe-Client-Info"];
 	if ([dev isKindOfClass:[NSString class]] && dev.length > 0u) {
@@ -10235,6 +10869,11 @@ hook_aa_absinthe_signer_sig(id self, SEL _cmd, NSData *data, void (^completion)(
 		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
 			@autoreleasepool {
 				NSData *sapdSig = unixnu_sapd_absinthe_sign(bodyCopy);
+				if (__atomic_fetch_add(&g_nac_diag_log_cnt, 1, __ATOMIC_RELAXED) < 16) {
+					unsigned long slen = [sapdSig isKindOfClass:[NSData class]] ? (unsigned long)sapdSig.length : 0UL;
+					rw_log("unixnu_auth[%s]: AAAbsintheSigner via sapd (in_len=%zu sig_len=%lu)\n",
+					    g_proc, in_len, slen);
+				}
 				cb(sapdSig, nil);
 			}
 		});
@@ -10269,8 +10908,10 @@ hook_aa_absinthe_signer_sig(id self, SEL _cmd, NSData *data, void (^completion)(
  * poison header X-MMe-Nas-E: -42184. Caller's completion block_invoke_2 (0x1b950de68) calls
  * dispatch_sync(self->_signingQueue, ...), so invoke completion(nil, nil) asynchronously to
  * guarantee zero deadlock while cleanly omitting X-MMe-Nas-E.
- * When loopback nac_signer.conf bridge is explicitly active in Preferences/appleaccountd,
- * allow execution to proceed into hooked -[AAAbsintheSigner signatureForData:completion:].
+ * When either loopback nac_signer.conf bridge or on-device unixnu-sapd is available in
+ * Preferences/appleaccountd/accountsd/ind, allow execution to proceed into hooked
+ * -[AAAbsintheSigner signatureForData:completion:] (which signs off the main thread via
+ * unixnu-sapd and returns nil instead of falling through to _KxmB0CKvgWt on failure).
  */
 static void (*orig_aa_absinthe_hdrs)(id, SEL, id, id, void (^)(NSDictionary *, NSError *));
 static uint32_t g_aa_absinthe_log_cnt = 0;
@@ -10279,12 +10920,22 @@ static void
 hook_aa_absinthe_hdrs(id self, SEL _cmd, id data, id flowID, void (^completion)(NSDictionary *, NSError *))
 {
 	bool nac_bridge_active = false;
+	bool sapd_active = false;
 	if (rw_proc_wants_nac_signer_hooks(g_proc)) {
 		rw_nac_signer_conf_t nac_conf;
 		rw_read_cached_nac_conf(&nac_conf);
 		nac_bridge_active = nac_conf.bridge_enabled;
+		if (!nac_bridge_active &&
+		    !rw_cb_is_open(&g_sapd_nac_cb_mu, &g_sapd_nac_cb) &&
+		    !rw_cb_is_open(&g_sapd_port_mu, &g_sapd_port_cb)) {
+			/* Never probe loopback sockets synchronously on the main thread;
+			 * hooked AAAbsintheSigner dispatches unixnu_sapd_absinthe_sign()
+			 * asynchronously and returns nil (never -42184) if sapd is down. */
+			sapd_active = rw_is_main_thread() ? true : rw_sapd_probe_ready();
+		}
 	}
-	if (rw_aa_should_skip_absinthe_ex(rw_anisette_configured_url() != nil, completion != nil, nac_bridge_active)) {
+	if (rw_aa_should_skip_absinthe_ex(rw_anisette_configured_url() != nil, completion != nil,
+	        nac_bridge_active || sapd_active)) {
 		if (__atomic_fetch_add(&g_aa_absinthe_log_cnt, 1, __ATOMIC_RELAXED) < 4) {
 			rw_log("unixnu_auth[%s]: AAURLSessionContext skip local Absinthe (omit X-MMe-Nas-E)\n",
 			    g_proc);
@@ -10365,6 +11016,48 @@ hook_aa_login_acct_parse(id self, SEL _cmd, NSInteger httpStatus, id responseBod
  * ONLY these two token-exchange requests keeps all other setup.icloud.com,
  * AppStore, appstored, and cloudd traffic 100% native iOS.
  */
+static NSString *rw_dd_collect_safe_key_csv(NSArray *keys, bool (*filter_fn)(const char *));
+
+static bool
+rw_align_aa_body_plist_dict(NSMutableDictionary *md, NSString *didStr, NSString *srlStr, int depth)
+{
+	if (md == nil || depth > 4) {
+		return false;
+	}
+	bool changed = false;
+	NSArray *keys = [md allKeys];
+	for (id k in keys) {
+		if (![k isKindOfClass:[NSString class]]) {
+			continue;
+		}
+		NSString *ks = (NSString *)k;
+		id val = md[ks];
+		if ([val isKindOfClass:[NSString class]]) {
+			if (didStr.length > 0 &&
+			    ([ks caseInsensitiveCompare:@"udid"] == NSOrderedSame ||
+			     [ks caseInsensitiveCompare:@"deviceUDID"] == NSOrderedSame ||
+			     [ks caseInsensitiveCompare:@"device-udid"] == NSOrderedSame)) {
+				if (![(NSString *)val isEqualToString:didStr]) {
+					md[ks] = didStr;
+					changed = true;
+				}
+			} else if (srlStr.length >= 8u &&
+			           ([ks caseInsensitiveCompare:@"serialNumber"] == NSOrderedSame ||
+			            [ks caseInsensitiveCompare:@"serial-number"] == NSOrderedSame)) {
+				if (![(NSString *)val isEqualToString:srlStr]) {
+					md[ks] = srlStr;
+					changed = true;
+				}
+			}
+		} else if ([val isKindOfClass:[NSMutableDictionary class]]) {
+			if (rw_align_aa_body_plist_dict((NSMutableDictionary *)val, didStr, srlStr, depth + 1)) {
+				changed = true;
+			}
+		}
+	}
+	return changed;
+}
+
 static id
 rw_align_aa_token_exchange_req(id reqObj, const char *hookTag)
 {
@@ -10406,10 +11099,45 @@ rw_align_aa_token_exchange_req(id reqObj, const char *hookTag)
 	if ([luObj isKindOfClass:[NSString class]] && [(NSString *)luObj length] > 0) {
 		[mreq setValue:(NSString *)luObj forHTTPHeaderField:@"X-Apple-I-MD-LU"];
 	}
+	NSString *srlStr = rw_get_aligned_serial_number();
+	if (srlStr.length >= 8u) {
+		[mreq setValue:srlStr forHTTPHeaderField:@"X-Apple-I-SRL-NO"];
+	}
 	if ([mdObj isKindOfClass:[NSString class]] && [(NSString *)mdObj length] > 0 &&
 	    [mdmObj isKindOfClass:[NSString class]] && [(NSString *)mdmObj length] > 0) {
 		[mreq setValue:(NSString *)mdObj forHTTPHeaderField:@"X-Apple-MD"];
 		[mreq setValue:(NSString *)mdmObj forHTTPHeaderField:@"X-Apple-MD-M"];
+	}
+	NSData *origBody = mreq.HTTPBody;
+	if (origBody.length > 0 && origBody.length <= 65536u) {
+		NSPropertyListFormat plFmt = NSPropertyListXMLFormat_v1_0;
+		id plObj = [NSPropertyListSerialization propertyListWithData:origBody
+		                                                     options:NSPropertyListMutableContainersAndLeaves
+		                                                      format:&plFmt
+		                                                       error:nil];
+		if ([plObj isKindOfClass:[NSMutableDictionary class]]) {
+			NSMutableDictionary *root = (NSMutableDictionary *)plObj;
+			bool bodyChanged = rw_align_aa_body_plist_dict(root, (NSString *)didObj, srlStr, 0);
+			if (bodyChanged) {
+				NSData *newBody = [NSPropertyListSerialization dataWithPropertyList:root
+				                                                             format:plFmt
+				                                                            options:0
+				                                                              error:nil];
+				if (newBody.length > 0) {
+					mreq.HTTPBody = newBody;
+				}
+			}
+			NSString *topKeys = rw_dd_collect_safe_key_csv([root allKeys], NULL);
+			id delObj = root[@"delegates"];
+			NSString *delKeys = [delObj isKindOfClass:[NSDictionary class]]
+			    ? rw_dd_collect_safe_key_csv([(NSDictionary *)delObj allKeys], NULL) : nil;
+			char bdiag[240];
+			snprintf(bdiag, sizeof(bdiag), "tag=%s changed=%d len=%lu keys=%.80s dels=%.80s",
+			    hookTag ? hookTag : "?", bodyChanged ? 1 : 0, (unsigned long)mreq.HTTPBody.length,
+			    topKeys.UTF8String ? topKeys.UTF8String : "none",
+			    delKeys.UTF8String ? delKeys.UTF8String : "none");
+			rw_aa_raw_diag_append("AATokenExchBody", bdiag);
+		}
 	}
 	rw_gsa_diag_append(hookTag, reqUrlStr.UTF8String, NULL, 0, 1);
 	return mreq;
@@ -10571,6 +11299,11 @@ hook_aa_ctx_appleid_hdrs(id self, SEL _cmd, id session, id task, id response,
 				}
 				if (gsaLu.length > 0) {
 					rw_dict_set_key_ci(m, @"X-Apple-I-MD-LU", gsaLu);
+				}
+				NSString *gsaSrl = rw_get_aligned_serial_number();
+				if (gsaSrl.length >= 8u) {
+					rw_dict_set_key_ci(m, @"X-Apple-I-SRL-NO", gsaSrl);
+					srlLen = (unsigned long)gsaSrl.length;
 				}
 				if (rw_url_is_aa_token_exchange(urlCopy.UTF8String) ||
 				    __atomic_fetch_add(&g_icloud_align_log_cnt, 1u, __ATOMIC_RELAXED) < 20u) {
@@ -11398,6 +12131,20 @@ rw_dd_capture_purchase_bag(id bag)
 	pthread_mutex_unlock(&g_dd_cache_mu);
 }
 
+static void
+rw_dd_capture_purchase_account(id acct)
+{
+	if (!g_is_appstored || acct == nil) {
+		return;
+	}
+	uint64_t encDsid = rw_account_extract_dsid(acct);
+	if (encDsid > 0ULL) {
+		pthread_mutex_lock(&g_dd_cache_mu);
+		g_dd_dsid = encDsid;
+		pthread_mutex_unlock(&g_dd_cache_mu);
+	}
+}
+
 static bool
 rw_dd_cookie_name_valid(const char *s)
 {
@@ -11772,7 +12519,11 @@ rw_dd_capture_request_headers(id req)
 			rw_dd_set_header_ci(g_dd_win_buy_all_hdrs, k, [v copy]);
 		}
 	}
+	NSString *learnedReqSf = (g_dd_dsid != 0ULL && g_dd_storefront != nil) ? [g_dd_storefront copy] : nil;
 	pthread_mutex_unlock(&g_dd_cache_mu);
+	if (learnedReqSf != nil) {
+		rw_learn_storefront(learnedReqSf, true);
+	}
 }
 
 static void
@@ -11858,6 +12609,9 @@ rw_dd_capture_response_cookies(id result)
 		g_dd_storefront = respSf;
 	}
 	pthread_mutex_unlock(&g_dd_cache_mu);
+	if (respSf != nil) {
+		rw_learn_storefront(respSf, true);
+	}
 	if (isBuyHost && u.path != nil && rw_dd_is_buy_product_path(u.path.UTF8String) &&
 	    [result respondsToSelector:sel_registerName("data")]) {
 		NSData *respBody = ((NSData *(*)(id, SEL))objc_msgSend)(result, sel_registerName("data"));
@@ -12500,6 +13254,10 @@ rw_dd_capture_buy_resp_diag(NSData *data, long httpStatus)
 	pthread_mutex_lock(&g_dd_cache_mu);
 	g_dd_win_buy_resp_summary = sum;
 	pthread_mutex_unlock(&g_dd_cache_mu);
+	if (httpStatus != 200L || d.songs_count == 0u) {
+		rw_log("unixnu_auth[appstored]: NativeBuy diag http=%ld fail=%.24s st=%ld keys=%.80s msg=\"%.64s\"\n",
+		    httpStatus, d.fail, d.plist_status, d.keys, d.msg);
+	}
 }
 
 static void
@@ -12994,7 +13752,7 @@ rw_dd_fetch_plaintext_asset(uint64_t itemId, uint64_t evid, uint64_t dsidHint,
 	/* Stage 1: DownloadDispatch ent/download (Configurator/2.21 + session GUID + kbsync + AMD/ADI) */
 	if ((rw_monotonic_ms() - t0_ms) < 24000LL) {
 		NSMutableDictionary<NSString *, NSString *> *h1 = [baseHdrs mutableCopy];
-		h1[@"Content-Type"] = @"application/x-www-form-urlencoded; charset=utf-8";
+		h1[@"Content-Type"] = @"application/x-apple-plist";
 		if (effDdCookie.length > 0) {
 			h1[@"Cookie"] = effDdCookie;
 		}
@@ -13036,8 +13794,9 @@ rw_dd_fetch_plaintext_asset(uint64_t itemId, uint64_t evid, uint64_t dsidHint,
 		NSMutableDictionary *b2 = [NSMutableDictionary dictionaryWithDictionary:@{
 			@"creditDisplay": @"",
 			@"guid": effGuid,
+			@"kbsync": kbsyncB64,
 			@"salableAdamId": @(itemId),
-			@"serialNumber": @"0",
+			@"serialNumber": serialB64,
 		}];
 		if (evidStr != nil) {
 			b2[@"externalVersionId"] = evidStr;
@@ -13071,8 +13830,9 @@ rw_dd_fetch_plaintext_asset(uint64_t itemId, uint64_t evid, uint64_t dsidHint,
 		NSMutableDictionary *b3 = [NSMutableDictionary dictionaryWithDictionary:@{
 			@"creditDisplay": @"",
 			@"guid": effGuid,
+			@"kbsync": kbsyncB64,
 			@"salableAdamId": @(itemId),
-			@"serialNumber": @"0",
+			@"serialNumber": serialB64,
 		}];
 		if (evidStr != nil) {
 			b3[@"appExtVrsId"] = evidStr;
@@ -13104,8 +13864,9 @@ rw_dd_fetch_plaintext_asset(uint64_t itemId, uint64_t evid, uint64_t dsidHint,
 		NSDictionary *b4 = @{
 			@"creditDisplay": @"",
 			@"guid": effGuid,
+			@"kbsync": kbsyncB64,
 			@"salableAdamId": @(itemId),
-			@"serialNumber": @"0",
+			@"serialNumber": serialB64,
 			@"appExtVrsId": evidStr,
 		};
 		NSString *u4 = [NSString stringWithFormat:@"%s?guid=%@", RW_DD_UPDATE_PRODUCT_URL, effGuid];
@@ -13284,6 +14045,670 @@ rw_dd_sinf_cache_store(uint64_t itemId, NSString *bundleId, NSData *sinfData)
 	}
 	pthread_mutex_unlock(&g_dd_sinf_cache_mu);
 	(void)rw_dd_sinf_persist_file(itemId, copyData);
+}
+
+/*
+ * Wave 13: Full session-bound multi-stage rescue when native MZBuy.woa/wa/buyProduct
+ * returns HTTP >= 500 (212 B Windows/Configurator kbsync under iOS AppStore UA).
+ * Resolves ACAccount + Keychain ams_secureToken (X-Token) + all 22 ACAccount Store
+ * cookies (mz_at0/mz_at_ssl) + 40-hex session GUID paired kbsync + AMD/MD/IMD + GS-Token,
+ * prioritizing plaintext IPA responses (zero dpInfo) before falling back to 12-hex store_guid.
+ */
+static void
+rw_dd_try_rescue_buy_http500(NSURL *u, id result, id error, void (^origDone)(id, id))
+{
+	if (origDone == nil) {
+		return;
+	}
+	NSDictionary *winBuyBody = nil;
+	NSString *cachedBuyHost = nil;
+	uint64_t dsid = 0ULL;
+	NSString *cachedSf = nil;
+	NSString *cachedBuyXtok = nil;
+	NSString *cachedAnyXtok = nil;
+	NSString *cachedAdsid = nil;
+	NSString *winBuyCookieRaw = nil;
+	NSString *winBuyGuid = nil;
+	NSString *winBuyGuidRaw = nil;
+	NSString *winBuyUA = nil;
+	NSString *winBuyURL = nil;
+	NSDictionary<NSString *, NSString *> *snapGenCookies = nil;
+	NSDictionary<NSString *, NSString *> *snapBuyCookies = nil;
+	NSDictionary<NSString *, NSString *> *winBuyHdrs = nil;
+	NSDictionary<NSString *, NSString *> *winBuyAllHdrs = nil;
+	pthread_mutex_lock(&g_dd_cache_mu);
+	winBuyBody = [g_dd_win_buy_body copy];
+	cachedBuyHost = [g_dd_buy_host copy];
+	dsid = g_dd_dsid;
+	cachedSf = [g_dd_storefront copy];
+	cachedBuyXtok = [g_dd_buy_xtoken copy];
+	cachedAnyXtok = [g_dd_xtoken copy];
+	cachedAdsid = [g_dd_adsid copy];
+	winBuyCookieRaw = [g_dd_win_buy_cookie_raw copy];
+	winBuyGuid = [g_dd_win_buy_guid copy];
+	winBuyGuidRaw = [g_dd_win_buy_guid_raw copy];
+	winBuyUA = [g_dd_win_buy_ua copy];
+	winBuyURL = [g_dd_win_buy_url copy];
+	snapGenCookies = g_dd_cookies != nil ? [g_dd_cookies copy] : nil;
+	snapBuyCookies = g_dd_buy_cookies != nil ? [g_dd_buy_cookies copy] : nil;
+	winBuyHdrs = g_dd_win_buy_hdrs != nil ? [g_dd_win_buy_hdrs copy] : nil;
+	winBuyAllHdrs = g_dd_win_buy_all_hdrs != nil ? [g_dd_win_buy_all_hdrs copy] : nil;
+	pthread_mutex_unlock(&g_dd_cache_mu);
+
+	id acct = rw_dd_find_itunes_account(dsid);
+	if (dsid == 0ULL && acct != nil) {
+		dsid = rw_account_extract_dsid(acct);
+	}
+
+	uint64_t itemId = 0ULL;
+	id adamObj = winBuyBody[@"salableAdamId"] ?: winBuyBody[@"adamId"];
+	if ([adamObj isKindOfClass:[NSNumber class]]) {
+		itemId = [(NSNumber *)adamObj unsignedLongLongValue];
+	} else if ([adamObj isKindOfClass:[NSString class]]) {
+		(void)rw_anisette_parse_u64_strict([(NSString *)adamObj UTF8String], &itemId);
+	}
+	if (dsid == 0ULL || itemId == 0ULL) {
+		rw_log("unixnu_auth[appstored]: MZBuy HTTP500 rescue skip (dsid=%llu item=%llu)\n",
+		    (unsigned long long)dsid, (unsigned long long)itemId);
+		origDone(result, error);
+		return;
+	}
+	NSString *pricingParam = @"STDRDL";
+	id ppObj = winBuyBody[@"pricingParameters"];
+	if ([ppObj isKindOfClass:[NSString class]] && [(NSString *)ppObj length] > 0) {
+		pricingParam = (NSString *)ppObj;
+	}
+	NSString *evidStr = nil;
+	id evObj = winBuyBody[@"appExtVrsId"] ?: winBuyBody[@"externalVersionId"];
+	if ([evObj isKindOfClass:[NSNumber class]] && [(NSNumber *)evObj unsignedLongLongValue] > 0ULL) {
+		evidStr = [NSString stringWithFormat:@"%llu", [(NSNumber *)evObj unsignedLongLongValue]];
+	} else if ([evObj isKindOfClass:[NSString class]] && [(NSString *)evObj length] > 0) {
+		evidStr = (NSString *)evObj;
+	}
+	NSString *bundleHint = [winBuyBody[@"bid"] isKindOfClass:[NSString class]] ? (NSString *)winBuyBody[@"bid"] : nil;
+
+	/* Extract GUID from failed request URL if not already cached */
+	if (u != nil && (winBuyGuid.length == 0 || winBuyGuidRaw.length == 0)) {
+		NSURLComponents *comps = [NSURLComponents componentsWithURL:u resolvingAgainstBaseURL:NO];
+		for (NSURLQueryItem *qi in comps.queryItems) {
+			if ([qi.name isKindOfClass:[NSString class]] &&
+			    [qi.name caseInsensitiveCompare:@"guid"] == NSOrderedSame &&
+			    [qi.value isKindOfClass:[NSString class]]) {
+				if (winBuyGuidRaw.length == 0 && rw_dd_header_value_safe(qi.value.UTF8String, 64u)) {
+					winBuyGuidRaw = [qi.value copy];
+				}
+				char cg[41] = "";
+				if (winBuyGuid.length == 0 && rw_dd_parse_hw_tail4_hex(qi.value.UTF8String, NULL, cg, NULL)) {
+					winBuyGuid = [NSString stringWithUTF8String:cg];
+				}
+				break;
+			}
+		}
+	}
+
+	/* 1. Session-bound 40-hex GUID + matching kbsync (matches X-Token & mz_at0 session!) */
+	char rawSessGuid[48] = "";
+	const char *sessGuidSrc = "none";
+	NSData *sessKbData = nil;
+	if (winBuyGuid.length > 0) {
+		sessKbData = rw_fetch_local_kbsync_for_hw(dsid, winBuyGuid, false, rawSessGuid, sizeof(rawSessGuid));
+		if (sessKbData.length >= 64) {
+			sessGuidSrc = "win_buy";
+		}
+	}
+	if (sessKbData.length < 64) {
+		sessKbData = rw_fetch_local_kbsync_for_hw(dsid, nil, false, rawSessGuid, sizeof(rawSessGuid));
+		if (sessKbData.length >= 64) {
+			sessGuidSrc = "dev_guid";
+		}
+	}
+	uint8_t sessTail4[4] = { 0u, 0u, 0u, 0u };
+	char cleanSessGuidC[41] = "";
+	size_t sessGuidLen = 0u;
+	NSString *effGuid = nil;
+	NSString *sessKbB64 = nil;
+	NSString *sessSerialB64 = nil;
+	if (sessKbData.length >= 64 && rw_dd_parse_hw_tail4_hex(rawSessGuid, sessTail4, cleanSessGuidC, &sessGuidLen)) {
+		uint8_t s9[9];
+		rw_dd_build_serial_bytes_tail4(sessTail4, s9);
+		sessSerialB64 = [[NSData dataWithBytes:s9 length:sizeof(s9)] base64EncodedStringWithOptions:0];
+		sessKbB64 = [sessKbData base64EncodedStringWithOptions:0];
+		NSString *cleanSessStr = [NSString stringWithUTF8String:cleanSessGuidC];
+		effGuid = (winBuyGuidRaw.length > 0) ? winBuyGuidRaw : cleanSessStr;
+	}
+
+	/* 2. Fallback 12-hex store_guid + matching kbsync */
+	char rawStoreGuid[48] = "";
+	NSData *storeKbData = rw_fetch_local_kbsync_ex(dsid, true, rawStoreGuid, sizeof(rawStoreGuid));
+	uint8_t storeTail4[4] = { 0u, 0u, 0u, 0u };
+	char cleanStoreGuidC[41] = "";
+	size_t storeGuidLen = 0u;
+	NSString *cleanStoreGuid = nil;
+	NSString *storeKbB64 = nil;
+	NSString *storeSerialB64 = nil;
+	if (storeKbData.length >= 64 && rw_dd_parse_hw_tail4_hex(rawStoreGuid, storeTail4, cleanStoreGuidC, &storeGuidLen)) {
+		uint8_t s9[9];
+		rw_dd_build_serial_bytes_tail4(storeTail4, s9);
+		storeSerialB64 = [[NSData dataWithBytes:s9 length:sizeof(s9)] base64EncodedStringWithOptions:0];
+		storeKbB64 = [storeKbData base64EncodedStringWithOptions:0];
+		cleanStoreGuid = [NSString stringWithUTF8String:cleanStoreGuidC];
+	}
+	if (effGuid == nil && cleanStoreGuid != nil) {
+		effGuid = cleanStoreGuid;
+		sessKbB64 = storeKbB64;
+		sessSerialB64 = storeSerialB64;
+		sessGuidLen = storeGuidLen;
+		sessGuidSrc = "store_guid";
+	}
+	if (effGuid == nil || sessKbB64 == nil || sessSerialB64 == nil) {
+		rw_log("unixnu_auth[appstored]: MZBuy HTTP500 rescue skip item=%llu (kbsync/guid unavailable)\n",
+		    (unsigned long long)itemId);
+		origDone(result, error);
+		return;
+	}
+
+	NSString *dsidStr = [NSString stringWithFormat:@"%llu", (unsigned long long)dsid];
+	NSString *itemStr = [NSString stringWithFormat:@"%llu", (unsigned long long)itemId];
+
+	NSString *storefront = cachedSf;
+	if (storefront.length == 0 && acct != nil && [acct respondsToSelector:sel_registerName("ams_storefront")]) {
+		id asf = ((id (*)(id, SEL))objc_msgSend)(acct, sel_registerName("ams_storefront"));
+		if ([asf isKindOfClass:[NSString class]] && rw_dd_header_value_safe([(NSString *)asf UTF8String], 64u)) {
+			storefront = (NSString *)asf;
+		}
+	}
+	if (storefront.length == 0) {
+		storefront = rw_current_storefront();
+	}
+
+	const char *xtokSrc = "none";
+	NSString *secToken = rw_dd_resolve_secure_token(acct, cachedBuyXtok, cachedAnyXtok, &xtokSrc);
+
+	NSString *adsid = cachedAdsid;
+	if (adsid.length == 0 && acct != nil && [acct respondsToSelector:sel_registerName("ams_altDSID")]) {
+		id ad = ((id (*)(id, SEL))objc_msgSend)(acct, sel_registerName("ams_altDSID"));
+		if ([ad isKindOfClass:[NSString class]] && rw_dd_header_value_safe([(NSString *)ad UTF8String], 128u)) {
+			adsid = (NSString *)ad;
+		}
+	}
+
+	NSMutableDictionary<NSString *, NSString *> *ddCookieMap = [NSMutableDictionary dictionaryWithCapacity:24];
+	size_t ddCkCnt = 0u;
+	bool ddHasMzAt = false;
+	NSString *ddCookieHdr = rw_dd_build_cookie_header_for_host(
+	    acct, @"downloaddispatch.itunes.apple.com", snapGenCookies, snapBuyCookies,
+	    ddCookieMap, &ddCkCnt, &ddHasMzAt);
+
+	NSString *buyHost = nil;
+	if (u.host.length > 0 && rw_dd_is_buy_host(u.host.UTF8String)) {
+		buyHost = [u.host lowercaseString];
+	} else if (cachedBuyHost.length > 0 && rw_dd_is_buy_host(cachedBuyHost.UTF8String)) {
+		buyHost = cachedBuyHost;
+	} else if (ddCookieMap[@"itspod"].length > 0) {
+		char pbuf[64] = "";
+		if (rw_dd_build_pod_buy_host(ddCookieMap[@"itspod"].UTF8String, pbuf, sizeof(pbuf))) {
+			buyHost = [NSString stringWithUTF8String:pbuf];
+		}
+	}
+	if (buyHost == nil) {
+		buyHost = @RW_DD_DEFAULT_BUY_HOST;
+	}
+
+	NSMutableDictionary<NSString *, NSString *> *buyCookieMap = [NSMutableDictionary dictionaryWithCapacity:24];
+	size_t buyCkCnt = 0u;
+	bool buyHasMzAt = false;
+	NSString *buyCookieHdr = rw_dd_build_cookie_header_for_host(
+	    acct, buyHost, (snapBuyCookies.count > 0) ? nil : snapGenCookies, snapBuyCookies,
+	    buyCookieMap, &buyCkCnt, &buyHasMzAt);
+
+	bool useRawCk = (winBuyCookieRaw.length > 0 &&
+	    rw_dd_header_value_safe(winBuyCookieRaw.UTF8String, 65536u) &&
+	    ([winBuyCookieRaw containsString:@"mz_at"] || !buyHasMzAt));
+	NSString *effBuyCookie = useRawCk ? winBuyCookieRaw : buyCookieHdr;
+	NSString *effDdCookie = useRawCk ? winBuyCookieRaw : ddCookieHdr;
+
+	NSDictionary *amdHdrs = rw_fetch_store_amd_headers();
+	NSDictionary *mdHdrs = (acct != nil) ? rw_ams_anisette_headers_for_type(1L, acct) : nil;
+	NSDictionary *imdHdrs = rw_fetch_anisette_headers();
+	int hasAmd = (amdHdrs != nil && amdHdrs[@"X-Apple-AMD"] != nil && amdHdrs[@"X-Apple-AMD-M"] != nil) ? 1 : 0;
+	int hasMd = (mdHdrs != nil && mdHdrs[@"X-Apple-MD"] != nil && mdHdrs[@"X-Apple-MD-M"] != nil) ? 1 : 0;
+	int hasImd = (imdHdrs != nil && imdHdrs[@"X-Apple-I-MD"] != nil && imdHdrs[@"X-Apple-I-MD-M"] != nil) ? 1 : 0;
+
+	NSMutableDictionary<NSString *, NSString *> *baseHdrs = [NSMutableDictionary dictionaryWithCapacity:28];
+	if (winBuyAllHdrs != nil) {
+		for (NSString *k in winBuyAllHdrs) {
+			if (!rw_dd_is_cloneable_auth_header(k.UTF8String)) {
+				continue;
+			}
+			NSString *v = winBuyAllHdrs[k];
+			if ([v isKindOfClass:[NSString class]] && rw_dd_header_value_safe(v.UTF8String, 4096u)) {
+				rw_dd_set_header_ci(baseHdrs, k, v);
+			}
+		}
+	}
+	if (winBuyHdrs != nil) {
+		for (NSString *k in winBuyHdrs) {
+			if (!rw_dd_is_cloneable_auth_header(k.UTF8String)) {
+				continue;
+			}
+			NSString *v = winBuyHdrs[k];
+			if ([v isKindOfClass:[NSString class]] && rw_dd_header_value_safe(v.UTF8String, 4096u)) {
+				rw_dd_set_header_ci(baseHdrs, k, v);
+			}
+		}
+	}
+	rw_dd_set_header_ci(baseHdrs, @"User-Agent", @RW_DD_CONFIGURATOR_UA);
+	rw_dd_set_header_ci(baseHdrs, @"Content-Type", @"application/x-apple-plist");
+	rw_dd_set_header_ci(baseHdrs, @"Accept", @"*/*");
+	rw_dd_set_header_ci_if_missing(baseHdrs, @"Accept-Language", @"en-US");
+	rw_dd_set_header_ci(baseHdrs, @"X-Dsid", dsidStr);
+	rw_dd_set_header_ci(baseHdrs, @"iCloud-DSID", dsidStr);
+	rw_dd_set_header_ci(baseHdrs, @"X-Apple-Store-Front", storefront);
+	rw_dd_set_header_ci_if_missing(baseHdrs, @"X-Apple-Tz", @"0");
+	rw_dd_set_header_ci(baseHdrs, @"X-Guid", effGuid);
+	if (secToken.length > 0) {
+		rw_dd_set_header_ci(baseHdrs, @"X-Token", secToken);
+	}
+	if (adsid.length > 0) {
+		rw_dd_set_header_ci(baseHdrs, @"X-Apple-ADSID", adsid);
+	}
+	for (NSDictionary *ah in @[ imdHdrs ?: @{}, amdHdrs ?: @{}, mdHdrs ?: @{} ]) {
+		for (NSString *k in ah) {
+			id v = ah[k];
+			if ([v isKindOfClass:[NSString class]] && [(NSString *)v length] > 0) {
+				rw_dd_set_header_ci(baseHdrs, k, (NSString *)v);
+			}
+		}
+	}
+	int hasGs = 0;
+	for (NSString *k in baseHdrs) {
+		if ([k caseInsensitiveCompare:@"X-Apple-GS-Token"] == NSOrderedSame && baseHdrs[k].length > 0) {
+			hasGs = 1;
+			break;
+		}
+	}
+	rw_log("unixnu_auth[appstored]: MZBuy HTTP500 rescue ctx item=%llu host=%s guid_len=%zu guid_src=%s xtok=%s(%lu) gs=%d amd=%d md=%d imd=%d ck=%zu mzat=%d raw_ck=%d pp=%s win_hdrs=%lu win_body=%lu ua_len=%lu kb_len=%lu\n",
+	    (unsigned long long)itemId, buyHost.UTF8String ? buyHost.UTF8String : "?",
+	    sessGuidLen, sessGuidSrc, xtokSrc, (unsigned long)secToken.length, hasGs, hasAmd, hasMd, hasImd,
+	    buyCkCnt, buyHasMzAt ? 1 : 0, useRawCk ? 1 : 0,
+	    pricingParam.UTF8String ? pricingParam.UTF8String : "?",
+	    (unsigned long)winBuyAllHdrs.count, (unsigned long)winBuyBody.count,
+	    (unsigned long)winBuyUA.length, (unsigned long)sessKbData.length);
+
+	/* Native iOS header set preserving original appstored UA + all cloneable buy headers + AMD + Cookie */
+	NSMutableDictionary<NSString *, NSString *> *iosHdrs = [NSMutableDictionary dictionaryWithCapacity:32];
+	if (winBuyAllHdrs != nil) {
+		for (NSString *k in winBuyAllHdrs) {
+			NSString *v = winBuyAllHdrs[k];
+			if ([v isKindOfClass:[NSString class]] && rw_dd_header_value_safe(v.UTF8String, 4096u)) {
+				rw_dd_set_header_ci(iosHdrs, k, v);
+			}
+		}
+	}
+	if (winBuyHdrs != nil) {
+		for (NSString *k in winBuyHdrs) {
+			NSString *v = winBuyHdrs[k];
+			if ([v isKindOfClass:[NSString class]] && rw_dd_header_value_safe(v.UTF8String, 4096u)) {
+				rw_dd_set_header_ci(iosHdrs, k, v);
+			}
+		}
+	}
+	if (winBuyUA.length > 0) {
+		rw_dd_set_header_ci(iosHdrs, @"User-Agent", winBuyUA);
+	}
+	rw_dd_set_header_ci_if_missing(iosHdrs, @"Content-Type", @"application/x-apple-plist");
+	rw_dd_set_header_ci_if_missing(iosHdrs, @"Accept", @"*/*");
+	rw_dd_set_header_ci_if_missing(iosHdrs, @"Accept-Language", @"en-US");
+	rw_dd_set_header_ci(iosHdrs, @"X-Dsid", dsidStr);
+	rw_dd_set_header_ci(iosHdrs, @"iCloud-DSID", dsidStr);
+	rw_dd_set_header_ci(iosHdrs, @"X-Apple-Store-Front", storefront);
+	rw_dd_set_header_ci(iosHdrs, @"X-Guid", effGuid);
+	if (secToken.length > 0) {
+		rw_dd_set_header_ci(iosHdrs, @"X-Token", secToken);
+	}
+	if (adsid.length > 0) {
+		rw_dd_set_header_ci(iosHdrs, @"X-Apple-ADSID", adsid);
+	}
+	for (NSDictionary *ah in @[ amdHdrs ?: @{}, mdHdrs ?: @{} ]) {
+		for (NSString *k in ah) {
+			id v = ah[k];
+			if ([v isKindOfClass:[NSString class]] && [(NSString *)v length] > 0) {
+				rw_dd_set_header_ci(iosHdrs, k, (NSString *)v);
+			}
+		}
+	}
+	if (effBuyCookie.length > 0) {
+		rw_dd_set_header_ci(iosHdrs, @"Cookie", effBuyCookie);
+	}
+	NSString *iosBuyURL = (winBuyURL.length > 0) ? winBuyURL
+	    : [NSString stringWithFormat:@"https://%@/WebObjects/MZBuy.woa/wa/buyProduct?guid=%@", buyHost, effGuid];
+
+	NSData *bestData = nil;
+	NSDictionary *bestPlist = nil;
+	const char *bestSrc = NULL;
+	NSData *fallbackDpData = nil;
+	NSDictionary *fallbackDpPlist = nil;
+	const char *fallbackDpSrc = NULL;
+	long lastSt = 0L;
+	NSData *lastRaw = nil;
+
+	auto evalCandidate = [&](const char *tag, long st, NSData *raw, const char *sigTag) -> bool {
+		if (st != 0L) lastSt = st;
+		if (raw.length > 0) lastRaw = raw;
+		if (st != 200L || raw.length == 0) {
+			rw_dd_diag_t d;
+			rw_dd_diag_init(&d);
+			if (raw.length > 0) {
+				(void)rw_dd_parse_asset_plist(raw, tag, NULL, NULL, NULL, NULL, NULL, NULL, &d);
+			}
+			rw_log("unixnu_auth[appstored]: MZBuy rescue %s miss item=%llu http=%ld sig=%s fail=%.24s msg=\"%.56s\"\n",
+			    tag, (unsigned long long)itemId, st, sigTag ? sigTag : "none", d.fail, d.msg);
+			return false;
+		}
+		id pl = [NSPropertyListSerialization propertyListWithData:raw options:NSPropertyListImmutable format:NULL error:nil];
+		if (![pl isKindOfClass:[NSDictionary class]]) {
+			return false;
+		}
+		NSDictionary *dict = (NSDictionary *)pl;
+		NSString *chkURL = nil;
+		NSData *chkSinf = nil;
+		rw_dd_diag_t d;
+		bool isPlain = rw_dd_parse_asset_plist(raw, tag, &chkURL, NULL, NULL, NULL, &chkSinf, NULL, &d);
+		if (isPlain && chkURL.length > 0) {
+			bestData = raw;
+			bestPlist = dict;
+			bestSrc = tag;
+			if (chkSinf.length > 0) {
+				rw_dd_sinf_cache_store(itemId, bundleHint, chkSinf);
+			}
+			return true;
+		}
+		if (dict[@"failureType"] == nil &&
+		    [dict[@"songList"] isKindOfClass:[NSArray class]] &&
+		    [(NSArray *)dict[@"songList"] count] > 0) {
+			if (fallbackDpData == nil) {
+				fallbackDpData = raw;
+				fallbackDpPlist = dict;
+				fallbackDpSrc = tag;
+			}
+			rw_log("unixnu_auth[appstored]: MZBuy rescue %s got dpInfo=%zu sig=%s (seeking plaintext next)\n",
+			    tag, d.dp_len, sigTag ? sigTag : "none");
+			return false;
+		}
+		rw_log("unixnu_auth[appstored]: MZBuy rescue %s miss item=%llu http=%ld sig=%s fail=%.24s msg=\"%.56s\"\n",
+		    tag, (unsigned long long)itemId, st, sigTag ? sigTag : "none", d.fail, d.msg);
+		return false;
+	};
+
+	NSMutableDictionary<NSString *, NSString *> *buyHdrs = [baseHdrs mutableCopy];
+	if (effBuyCookie.length > 0) {
+		rw_dd_set_header_ci(buyHdrs, @"Cookie", effBuyCookie);
+	}
+	NSMutableDictionary<NSString *, NSString *> *ddHdrs = [baseHdrs mutableCopy];
+	if (effDdCookie.length > 0) {
+		rw_dd_set_header_ci(ddHdrs, @"Cookie", effDdCookie);
+	}
+
+	/* Stage R0a: Native iOS MZBuy cloned body + forced X-Apple-ActionSignature (SHA1-20 via unixnu-sapd) */
+	if (winBuyUA.length > 0) {
+		NSMutableDictionary *b0a = rw_dd_build_cloned_body(
+		    winBuyBody, itemStr, evidStr, effGuid, sessKbB64, sessSerialB64, nil, @"-r0a");
+		const char *sigUsed = "none";
+		long st = 0L;
+		NSData *r = rw_dd_post_plist_signed(iosBuyURL, iosHdrs, b0a, false,
+		    RW_DD_SIGN_SHA1_20, nil, &sigUsed, &st);
+		(void)evalCandidate("R0a(MZBuy.IosSigned)", st, r, sigUsed);
+	}
+
+	/* Stage R0b: Native iOS MZBuy with X-Apple-TA-Device thinning header restored + SHA1-20 signature */
+	if (bestData == nil && winBuyUA.length > 0) {
+		NSMutableDictionary<NSString *, NSString *> *h0b = [iosHdrs mutableCopy];
+		rw_dd_set_header_ci(h0b, @"X-Apple-TA-Device", @"iPad17,3");
+		NSMutableDictionary *b0b = rw_dd_build_cloned_body(
+		    winBuyBody, itemStr, evidStr, effGuid, sessKbB64, sessSerialB64, nil, @"-r0b");
+		const char *sigUsed = "none";
+		long st = 0L;
+		NSData *r = rw_dd_post_plist_signed(iosBuyURL, h0b, b0b, false,
+		    RW_DD_SIGN_SHA1_20, nil, &sigUsed, &st);
+		(void)evalCandidate("R0b(MZBuy.IosThinning)", st, r, sigUsed);
+	}
+
+	/* Stage R0d: Native iOS MZBuy with 12-hex store_guid + matching kbsync */
+	if (bestData == nil && winBuyUA.length > 0 && cleanStoreGuid.length > 0 &&
+	    ![cleanStoreGuid isEqualToString:effGuid] && storeKbB64.length > 0 && storeSerialB64.length > 0) {
+		NSMutableDictionary<NSString *, NSString *> *h0d = [iosHdrs mutableCopy];
+		rw_dd_set_header_ci(h0d, @"X-Guid", cleanStoreGuid);
+		NSMutableDictionary *b0d = rw_dd_build_cloned_body(
+		    winBuyBody, itemStr, evidStr, cleanStoreGuid, storeKbB64, storeSerialB64, nil, @"-r0d");
+		b0d[@"guid"] = cleanStoreGuid;
+		b0d[@"kbsync"] = storeKbB64;
+		b0d[@"serialNumber"] = storeSerialB64;
+		NSString *u0d = [NSString stringWithFormat:@"https://%@/WebObjects/MZBuy.woa/wa/buyProduct?guid=%@",
+		    buyHost, cleanStoreGuid];
+		const char *sigUsed = "none";
+		long st = 0L;
+		NSData *r = rw_dd_post_plist_signed(u0d, h0d, b0d, false,
+		    RW_DD_SIGN_SHA1_20, nil, &sigUsed, &st);
+		(void)evalCandidate("R0d(MZBuy.IosStoreGuid12)", st, r, sigUsed);
+	}
+
+	/* Stage R0e: MZFinance.woa/wa/buyProduct with native iOS UA + cloned body + SHA1-20 signature */
+	if (bestData == nil && winBuyUA.length > 0) {
+		NSMutableDictionary *b0e = rw_dd_build_cloned_body(
+		    winBuyBody, itemStr, evidStr, effGuid, sessKbB64, sessSerialB64, nil, @"-r0e");
+		NSString *u0e = [NSString stringWithFormat:@"https://%@%s?guid=%@",
+		    buyHost, RW_DD_FINANCE_BUY_PRODUCT_PATH, effGuid];
+		const char *sigUsed = "none";
+		long st = 0L;
+		NSData *r = rw_dd_post_plist_signed(u0e, iosHdrs, b0e, false,
+		    RW_DD_SIGN_SHA1_20, nil, &sigUsed, &st);
+		(void)evalCandidate("R0e(MZFinance.IosUA)", st, r, sigUsed);
+	}
+
+	/* Stage R1a: MZFinance.woa/wa/buyProduct (ConfiguratorBuy, 40-hex session GUID + original pricingParam) */
+	if (bestData == nil) {
+		NSMutableDictionary *b = [NSMutableDictionary dictionaryWithDictionary:@{
+			@"buyWithoutAuthorization": @"true",
+			@"creditDisplay": @"",
+			@"guid": effGuid,
+			@"hasAskedToFulfillPreorder": @"true",
+			@"hasDoneAgeCheck": @"true",
+			@"kbsync": sessKbB64,
+			@"needDiv": @"0",
+			@"pricingParameters": pricingParam,
+			@"productType": @"C",
+			@"salableAdamId": @(itemId),
+			@"serialNumber": sessSerialB64,
+		}];
+		if (evidStr.length > 0) b[@"appExtVrsId"] = evidStr;
+		NSString *u1 = [NSString stringWithFormat:@"https://%@%s?guid=%@",
+		    buyHost, RW_DD_FINANCE_BUY_PRODUCT_PATH, effGuid];
+		const char *sigUsed = "none";
+		long st = 0L;
+		NSData *r = rw_dd_post_plist_signed(u1, buyHdrs, b, false,
+		    RW_DD_SIGN_SHA1_20, nil, &sigUsed, &st);
+		(void)evalCandidate("R1a(MZFinance.ConfiguratorBuy)", st, r, sigUsed);
+	}
+
+	/* Stage R1b: If pricingParam was STDQ (first-time GET), also try STDRDL on MZFinance.woa/wa/buyProduct */
+	if (bestData == nil && ![pricingParam isEqualToString:@"STDRDL"]) {
+		NSMutableDictionary *b = [NSMutableDictionary dictionaryWithDictionary:@{
+			@"buyWithoutAuthorization": @"true",
+			@"creditDisplay": @"",
+			@"guid": effGuid,
+			@"hasAskedToFulfillPreorder": @"true",
+			@"hasDoneAgeCheck": @"true",
+			@"kbsync": sessKbB64,
+			@"needDiv": @"0",
+			@"pricingParameters": @"STDRDL",
+			@"productType": @"C",
+			@"salableAdamId": @(itemId),
+			@"serialNumber": sessSerialB64,
+		}];
+		if (evidStr.length > 0) b[@"appExtVrsId"] = evidStr;
+		NSString *u1b = [NSString stringWithFormat:@"https://%@%s?guid=%@",
+		    buyHost, RW_DD_FINANCE_BUY_PRODUCT_PATH, effGuid];
+		long st = 0L;
+		NSData *r = rw_dd_post_plist_ex(u1b, buyHdrs, b, false, true, &st);
+		(void)evalCandidate("R1b(MZFinance.STDRDL)", st, r, "sha1_20");
+	}
+
+	/* Stage R2: MZFinance.woa/wa/volumeStoreDownloadProduct (canonical owned-app plaintext IPA) */
+	if (bestData == nil) {
+		NSMutableDictionary *b = [NSMutableDictionary dictionaryWithDictionary:@{
+			@"creditDisplay": @"",
+			@"guid": effGuid,
+			@"kbsync": sessKbB64,
+			@"salableAdamId": @(itemId),
+			@"serialNumber": sessSerialB64,
+		}];
+		if (evidStr.length > 0) b[@"externalVersionId"] = evidStr;
+		NSString *u2 = [NSString stringWithFormat:@"https://%@%s?guid=%@",
+		    buyHost, RW_DD_VOLUME_STORE_PATH, effGuid];
+		long st = 0L;
+		NSData *r = rw_dd_post_plist_ex(u2, buyHdrs, b, true, false, &st);
+		(void)evalCandidate("R2(MZFinance.VolumeStore)", st, r, "none");
+	}
+
+	/* Stage R3: DownloadDispatch /ent/download (XML plist + session GUID + kbsync) */
+	if (bestData == nil) {
+		NSMutableDictionary *b = [NSMutableDictionary dictionaryWithDictionary:@{
+			@"creditDisplay": @"",
+			@"guid": effGuid,
+			@"salableAdamId": itemStr,
+			@"serialNumber": sessSerialB64,
+			@"kbsync": sessKbB64,
+		}];
+		if (evidStr.length > 0) b[@"externalVersionId"] = evidStr;
+		NSString *u3 = [NSString stringWithFormat:@"%s?guid=%@", RW_DD_DOWNLOAD_DISPATCH_URL, effGuid];
+		long st = 0L;
+		NSData *r = rw_dd_post_plist_ex(u3, ddHdrs, b, false, false, &st);
+		(void)evalCandidate("R3(DownloadDispatch.ent)", st, r, "none");
+	}
+
+	/* Stage R4: DownloadDispatch /r/redownload (with paired kbsync so SINF binds to account key) */
+	if (bestData == nil) {
+		NSMutableDictionary *b = [NSMutableDictionary dictionaryWithDictionary:@{
+			@"creditDisplay": @"",
+			@"guid": effGuid,
+			@"kbsync": sessKbB64,
+			@"salableAdamId": @(itemId),
+			@"serialNumber": sessSerialB64,
+		}];
+		if (evidStr.length > 0) b[@"appExtVrsId"] = evidStr;
+		NSString *u4 = [NSString stringWithFormat:@"%s?guid=%@", RW_DD_REDOWNLOAD_URL, effGuid];
+		long st = 0L;
+		NSData *r = rw_dd_post_plist_ex(u4, ddHdrs, b, true, false, &st);
+		(void)evalCandidate("R4(DownloadDispatch.rdl)", st, r, "none");
+	}
+
+	/* Stage R5: Fallback 12-hex store_guid on MZFinance.woa/wa/buyProduct */
+	if (bestData == nil && cleanStoreGuid.length > 0 && ![cleanStoreGuid isEqualToString:effGuid] &&
+	    storeKbB64.length > 0 && storeSerialB64.length > 0) {
+		NSMutableDictionary<NSString *, NSString *> *h12 = [buyHdrs mutableCopy];
+		rw_dd_set_header_ci(h12, @"X-Guid", cleanStoreGuid);
+		NSMutableDictionary *b = [NSMutableDictionary dictionaryWithDictionary:@{
+			@"buyWithoutAuthorization": @"true",
+			@"creditDisplay": @"",
+			@"guid": cleanStoreGuid,
+			@"hasAskedToFulfillPreorder": @"true",
+			@"hasDoneAgeCheck": @"true",
+			@"kbsync": storeKbB64,
+			@"needDiv": @"0",
+			@"pricingParameters": pricingParam,
+			@"productType": @"C",
+			@"salableAdamId": @(itemId),
+			@"serialNumber": storeSerialB64,
+		}];
+		if (evidStr.length > 0) b[@"appExtVrsId"] = evidStr;
+		NSString *u5 = [NSString stringWithFormat:@"https://%@%s?guid=%@",
+		    buyHost, RW_DD_FINANCE_BUY_PRODUCT_PATH, cleanStoreGuid];
+		long st = 0L;
+		NSData *r = rw_dd_post_plist_ex(u5, h12, b, false, true, &st);
+		(void)evalCandidate("R5(MZFinance.StoreGuid12)", st, r, "sha1_20");
+	}
+
+	/* Stage R6 (last resort): Native iOS MZBuy without kbsync only if all kbsync-bearing stages failed */
+	if (bestData == nil && winBuyUA.length > 0) {
+		NSMutableDictionary *b6 = rw_dd_build_cloned_body(
+		    winBuyBody, itemStr, evidStr, effGuid, nil, sessSerialB64, nil, @"-r6");
+		[b6 removeObjectForKey:@"kbsync"];
+		const char *sigUsed = "none";
+		long st = 0L;
+		NSData *r = rw_dd_post_plist_signed(iosBuyURL, iosHdrs, b6, false,
+		    RW_DD_SIGN_SHA1_20, nil, &sigUsed, &st);
+		(void)evalCandidate("R6(MZBuy.IosNoKbsync)", st, r, sigUsed);
+	}
+
+	if (bestData == nil && fallbackDpData != nil) {
+		bestData = fallbackDpData;
+		bestPlist = fallbackDpPlist;
+		bestSrc = fallbackDpSrc;
+	}
+
+	if (bestData != nil && bestPlist != nil) {
+		NSArray *songs = [bestPlist[@"songList"] isKindOfClass:[NSArray class]]
+		    ? (NSArray *)bestPlist[@"songList"] : @[];
+		if (songs.count > 0 && [songs[0] isKindOfClass:[NSDictionary class]]) {
+			id sinfs = ((NSDictionary *)songs[0])[@"sinfs"];
+			if ([sinfs isKindOfClass:[NSArray class]]) {
+				for (id sitem in (NSArray *)sinfs) {
+					if ([sitem isKindOfClass:[NSDictionary class]] &&
+					    [((NSDictionary *)sitem)[@"sinf"] isKindOfClass:[NSData class]]) {
+						rw_dd_sinf_cache_store(itemId, bundleHint, (NSData *)((NSDictionary *)sitem)[@"sinf"]);
+						break;
+					}
+				}
+			}
+		}
+		NSURL *respURL = u != nil ? u : [NSURL URLWithString:[NSString stringWithFormat:@"https://%@%s",
+		    buyHost, RW_DD_FINANCE_BUY_PRODUCT_PATH]];
+		NSHTTPURLResponse *http200 = [[NSHTTPURLResponse alloc] initWithURL:respURL
+		    statusCode:200 HTTPVersion:@"HTTP/1.1"
+		    headerFields:@{
+			    @"Content-Type": @"application/x-apple-plist",
+			    @"Content-Length": [NSString stringWithFormat:@"%lu", (unsigned long)bestData.length],
+		    }];
+		id origTask = (result != nil && [result respondsToSelector:@selector(task)])
+		    ? ((id (*)(id, SEL))objc_msgSend)(result, @selector(task)) : nil;
+		Class resCls = objc_getClass("AMSURLResult");
+		id rescued = nil;
+		SEL init4Sel = sel_registerName("initWithTask:response:data:object:");
+		if (resCls != Nil && [resCls instancesRespondToSelector:init4Sel]) {
+			rescued = ((id (*)(id, SEL, id, id, id, id))objc_msgSend)(
+			    [resCls alloc], init4Sel, origTask, http200, bestData, bestPlist);
+		}
+		if (rescued == nil && resCls != Nil) {
+			rescued = [[resCls alloc] init];
+		}
+		if (rescued != nil) {
+			if ([rescued respondsToSelector:sel_registerName("setData:")]) {
+				((void (*)(id, SEL, id))objc_msgSend)(rescued, sel_registerName("setData:"), bestData);
+			}
+			if ([rescued respondsToSelector:sel_registerName("setResponse:")]) {
+				((void (*)(id, SEL, id))objc_msgSend)(rescued, sel_registerName("setResponse:"), http200);
+			}
+			if ([rescued respondsToSelector:sel_registerName("setObject:")]) {
+				((void (*)(id, SEL, id))objc_msgSend)(rescued, sel_registerName("setObject:"), bestPlist);
+			}
+			if (origTask != nil && [rescued respondsToSelector:sel_registerName("setTask:")]) {
+				((void (*)(id, SEL, id))objc_msgSend)(rescued, sel_registerName("setTask:"), origTask);
+			}
+			rw_log("unixnu_auth[appstored]: MZBuy HTTP 500 rescued via %s (item=%llu songs=%lu bytes=%lu)\n",
+			    bestSrc ? bestSrc : "rescue", (unsigned long long)itemId,
+			    (unsigned long)songs.count, (unsigned long)bestData.length);
+			origDone(rescued, nil);
+			return;
+		}
+	}
+	rw_dd_diag_t diag;
+	rw_dd_diag_init(&diag);
+	if (lastRaw.length > 0) {
+		(void)rw_dd_parse_asset_plist(lastRaw, "RescueExhausted", NULL, NULL, NULL, NULL, NULL, NULL, &diag);
+	}
+	rw_log("unixnu_auth[appstored]: MZBuy HTTP500 rescue exhausted item=%llu http=%ld fail=%.24s msg=\"%.64s\"\n",
+	    (unsigned long long)itemId, lastSt, diag.fail, diag.msg);
+	origDone(result, error);
 }
 
 static NSData *
@@ -15464,35 +16889,43 @@ static int g_ne_hook_installed = 0;
 static pthread_mutex_t g_ne_hook_lock = PTHREAD_MUTEX_INITIALIZER;
 static __thread int t_in_ne_hook = 0;
 
-static bool
-unixnu_ne_parse_flag_text(const char *buf, size_t len)
+static int
+unixnu_ne_parse_flag_state(const char *buf, size_t len)
 {
-	if (buf == NULL || len == 0u) return false;
+	if (buf == NULL || len == 0u) return 0;
 	size_t i = 0u, n = 0u;
 	char tok[16];
 	while (i < len && (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\r' || buf[i] == '\n')) i++;
 	while (i < len && buf[i] != ' ' && buf[i] != '\t' && buf[i] != '\r' && buf[i] != '\n' && buf[i] != '\0') {
-		if (n + 1u >= sizeof(tok)) return false;
+		if (n + 1u >= sizeof(tok)) return 0;
 		tok[n++] = buf[i++];
 	}
 	tok[n] = '\0';
 	while (i < len && (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\r' || buf[i] == '\n')) i++;
-	if (i != len) return false;
-	return strcmp(tok, "1") == 0 || strcmp(tok, "on") == 0 || strcmp(tok, "ON") == 0 ||
-	       strcmp(tok, "true") == 0 || strcmp(tok, "TRUE") == 0 ||
-	       strcmp(tok, "yes") == 0 || strcmp(tok, "YES") == 0;
+	if (i != len) return 0;
+	if (strcmp(tok, "1") == 0 || strcmp(tok, "on") == 0 || strcmp(tok, "ON") == 0 ||
+	    strcmp(tok, "true") == 0 || strcmp(tok, "TRUE") == 0 ||
+	    strcmp(tok, "yes") == 0 || strcmp(tok, "YES") == 0) {
+		return 1;
+	}
+	if (strcmp(tok, "0") == 0 || strcmp(tok, "off") == 0 || strcmp(tok, "OFF") == 0 ||
+	    strcmp(tok, "false") == 0 || strcmp(tok, "FALSE") == 0 ||
+	    strcmp(tok, "no") == 0 || strcmp(tok, "NO") == 0) {
+		return -1;
+	}
+	return 0;
 }
 
-static bool
+static int
 unixnu_ne_read_flag_file(const char *path)
 {
 	int fd = rw_open_retry(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
-	if (fd < 0) return false;
+	if (fd < 0) return 0;
 	struct stat st;
 	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != 0 ||
 	    (st.st_mode & 0022) != 0 || st.st_size <= 0 || st.st_size > 256) {
 		close(fd);
-		return false;
+		return 0;
 	}
 	char buf[258];
 	ssize_t n;
@@ -15500,9 +16933,9 @@ unixnu_ne_read_flag_file(const char *path)
 		n = read(fd, buf, 256);
 	} while (n < 0 && errno == EINTR);
 	close(fd);
-	if (n <= 0) return false;
+	if (n <= 0) return 0;
 	buf[n] = '\0';
-	return unixnu_ne_parse_flag_text(buf, (size_t)n);
+	return unixnu_ne_parse_flag_state(buf, (size_t)n);
 }
 
 static BOOL
@@ -15518,8 +16951,9 @@ hook_ne_should_prompt_local_auth(id self, SEL _cmd)
 		t_in_ne_hook--;
 		return NO;
 	}
-	if (!unixnu_ne_read_flag_file(UNIXNU_NE_FLAG_PRIMARY) &&
-	    !unixnu_ne_read_flag_file(UNIXNU_NE_FLAG_FALLBACK)) {
+	int f_pri = unixnu_ne_read_flag_file(UNIXNU_NE_FLAG_PRIMARY);
+	int f_fb  = unixnu_ne_read_flag_file(UNIXNU_NE_FLAG_FALLBACK);
+	if (f_pri < 0 || (f_pri == 0 && f_fb < 0)) {
 		t_in_ne_hook--;
 		return YES;
 	}
@@ -15537,6 +16971,7 @@ hook_ne_should_prompt_local_auth(id self, SEL _cmd)
 		return YES;
 	}
 	BOOL skip = NO;
+	long la_err_code = 0;
 	@autoreleasepool {
 		Class la_cls = objc_getClass("LAContext");
 		if (la_cls == Nil) {
@@ -15554,12 +16989,17 @@ hook_ne_should_prompt_local_auth(id self, SEL _cmd)
 				    [laErr.domain isEqualToString:@"com.apple.LocalAuthentication"] &&
 				    (laErr.code == -10 || laErr.code == -1000 || laErr.code == -5)) {
 					skip = YES;
+					la_err_code = (long)laErr.code;
 				}
 				if ([ctx respondsToSelector:sel_registerName("invalidate")]) {
 					((void (*)(id, SEL))objc_msgSend)(ctx, sel_registerName("invalidate"));
 				}
 			}
 		}
+	}
+	if (skip) {
+		rw_log("unixnu_auth[nehelper]: skipping no-passcode VPN LocalAuth prompt (lock=%d laErr=%ld)\n",
+		    lock_state, la_err_code);
 	}
 	t_in_ne_hook--;
 	return skip ? NO : YES;
@@ -15611,6 +17051,1904 @@ static volatile uint32_t g_late_image_epoch = 0;
 static volatile int g_late_retry_armed = 0;
 static __thread int t_in_bundle_rehook = 0;
 
+/*
+ * Non-SEP LocalAuthentication & AMSBiometrics fallback for App Store purchase
+ * confirmation sheets (ServicesPaymentAngel / appstored / AppStore / storekitd).
+ *
+ * On boards without Apple SEP hardware, LAContext ACMCreate fails with
+ * com.apple.LocalAuthentication Code=-10 ("ACMCreate failed: -5"), causing
+ * ServicesPaymentAngel's confirmation sheet to stall indefinitely on the blue
+ * checkmark state. We NEVER forge biometric success; instead we report
+ * biometry unavailable (LABiometryTypeNone / LAErrorBiometryNotAvailable = -6 /
+ * AMSBiometricsTypeNone) so Apple's built-in password / non-biometric purchase
+ * confirmation flow runs cleanly and completes back to appstored.
+ */
+static const NSInteger kRwLAPolicyBiometrics = 1;
+static const NSInteger kRwLAPolicyBiometricsOrWatch = 4;
+static const NSInteger kRwLAPolicyCompanion = 5;
+static const NSInteger kRwLAPolicyBiometricsOrCompanion = 6;
+static const NSInteger kRwLAErrorBiometryNotAvailable = -6;
+static const NSInteger kRwLAErrorAcmFailure = -10;
+
+static inline bool
+rw_la_policy_is_biometric_only(NSInteger policy)
+{
+	return policy == kRwLAPolicyBiometrics ||
+	       policy == kRwLAPolicyBiometricsOrWatch ||
+	       policy == kRwLAPolicyCompanion ||
+	       policy == kRwLAPolicyBiometricsOrCompanion;
+}
+
+static NSError *
+rw_la_biometry_unavailable_error(void)
+{
+	return [NSError errorWithDomain:@"com.apple.LocalAuthentication"
+	                           code:kRwLAErrorBiometryNotAvailable
+	                       userInfo:@{
+		NSLocalizedDescriptionKey: @"Biometry is not available on this device."
+	}];
+}
+
+static bool
+rw_la_error_is_acm_failure(NSError *err)
+{
+	if (err == nil) {
+		return false;
+	}
+	return [err.domain isEqualToString:@"com.apple.LocalAuthentication"] &&
+	       err.code == kRwLAErrorAcmFailure;
+}
+
+static NSInteger (*orig_la_biometry_type)(id, SEL);
+static NSInteger
+hook_la_biometry_type(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return 0; /* LABiometryTypeNone */
+}
+
+static BOOL (*orig_la_can_eval)(id, SEL, NSInteger, NSError *__autoreleasing *);
+static uint32_t g_la_fallback_log_cnt = 0;
+static BOOL
+hook_la_can_eval(id self, SEL _cmd, NSInteger policy, NSError *__autoreleasing *error)
+{
+	if (rw_la_policy_is_biometric_only(policy)) {
+		if (error != NULL) {
+			*error = rw_la_biometry_unavailable_error();
+		}
+		if (__atomic_fetch_add(&g_la_fallback_log_cnt, 1, __ATOMIC_RELAXED) < 12) {
+			rw_log("unixnu_auth[%s]: LAContext canEvaluatePolicy(%ld) -> NO (biometry unavailable on non-SEP)\n",
+			    g_proc, (long)policy);
+		}
+		return NO;
+	}
+	BOOL (*orig_fn)(id, SEL, NSInteger, NSError *__autoreleasing *) =
+	    __atomic_load_n(&orig_la_can_eval, __ATOMIC_ACQUIRE);
+	if (orig_fn == NULL) {
+		if (error != NULL) {
+			*error = rw_la_biometry_unavailable_error();
+		}
+		return NO;
+	}
+	NSError *__autoreleasing localErr = nil;
+	BOOL ok = orig_fn(self, _cmd, policy, &localErr);
+	if (!ok && rw_la_error_is_acm_failure(localErr)) {
+		if (__atomic_fetch_add(&g_la_fallback_log_cnt, 1, __ATOMIC_RELAXED) < 12) {
+			rw_log("unixnu_auth[%s]: LAContext canEvaluatePolicy(%ld) ACM -10 -> LAErrorBiometryNotAvailable (-6)\n",
+			    g_proc, (long)policy);
+		}
+		localErr = rw_la_biometry_unavailable_error();
+	}
+	if (error != NULL) {
+		*error = localErr;
+	}
+	return ok;
+}
+
+static void (*orig_la_eval_reason)(id, SEL, NSInteger, id, void (^)(BOOL, NSError *));
+static void
+hook_la_eval_reason(id self, SEL _cmd, NSInteger policy, id localizedReason, void (^reply)(BOOL, NSError *))
+{
+	if (rw_la_policy_is_biometric_only(policy)) {
+		if (__atomic_fetch_add(&g_la_fallback_log_cnt, 1, __ATOMIC_RELAXED) < 12) {
+			rw_log("unixnu_auth[%s]: LAContext evaluatePolicy(%ld, reason) -> biometry unavailable (-6)\n",
+			    g_proc, (long)policy);
+		}
+		if (reply != nil) {
+			void (^cb)(BOOL, NSError *) = [reply copy];
+			dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+				cb(NO, rw_la_biometry_unavailable_error());
+			});
+		}
+		return;
+	}
+	void (*orig_fn)(id, SEL, NSInteger, id, void (^)(BOOL, NSError *)) =
+	    __atomic_load_n(&orig_la_eval_reason, __ATOMIC_ACQUIRE);
+	if (orig_fn == NULL) {
+		if (reply != nil) {
+			void (^cb)(BOOL, NSError *) = [reply copy];
+			dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+				cb(NO, rw_la_biometry_unavailable_error());
+			});
+		}
+		return;
+	}
+	void (^cb)(BOOL, NSError *) = reply != nil ? [reply copy] : nil;
+	orig_fn(self, _cmd, policy, localizedReason, ^(BOOL success, NSError *err) {
+		if (!success && rw_la_error_is_acm_failure(err)) {
+			err = rw_la_biometry_unavailable_error();
+		}
+		if (cb != nil) {
+			cb(success, err);
+		}
+	});
+}
+
+static void (*orig_la_eval_options)(id, SEL, NSInteger, id, void (^)(NSDictionary *, NSError *));
+static void
+hook_la_eval_options(id self, SEL _cmd, NSInteger policy, id options, void (^reply)(NSDictionary *, NSError *))
+{
+	if (rw_la_policy_is_biometric_only(policy)) {
+		if (__atomic_fetch_add(&g_la_fallback_log_cnt, 1, __ATOMIC_RELAXED) < 12) {
+			rw_log("unixnu_auth[%s]: LAContext evaluatePolicy(%ld, options) -> biometry unavailable (-6)\n",
+			    g_proc, (long)policy);
+		}
+		if (reply != nil) {
+			void (^cb)(NSDictionary *, NSError *) = [reply copy];
+			dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+				cb(nil, rw_la_biometry_unavailable_error());
+			});
+		}
+		return;
+	}
+	void (*orig_fn)(id, SEL, NSInteger, id, void (^)(NSDictionary *, NSError *)) =
+	    __atomic_load_n(&orig_la_eval_options, __ATOMIC_ACQUIRE);
+	if (orig_fn == NULL) {
+		if (reply != nil) {
+			void (^cb)(NSDictionary *, NSError *) = [reply copy];
+			dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+				cb(nil, rw_la_biometry_unavailable_error());
+			});
+		}
+		return;
+	}
+	void (^cb)(NSDictionary *, NSError *) = reply != nil ? [reply copy] : nil;
+	orig_fn(self, _cmd, policy, options, ^(NSDictionary *res, NSError *err) {
+		if (res == nil && rw_la_error_is_acm_failure(err)) {
+			err = rw_la_biometry_unavailable_error();
+		}
+		if (cb != nil) {
+			cb(res, err);
+		}
+	});
+}
+
+static NSInteger (*orig_ams_bio_type)(id, SEL);
+static NSInteger hook_ams_bio_type(id self, SEL _cmd) { (void)self; (void)_cmd; return 0; }
+static NSInteger (*orig_ams_bio_dev_state)(id, SEL);
+static NSInteger hook_ams_bio_dev_state(id self, SEL _cmd) { (void)self; (void)_cmd; return 0; }
+static BOOL (*orig_ams_bio_avail_acct)(id, SEL, id);
+static BOOL hook_ams_bio_avail_acct(id self, SEL _cmd, id acct) { (void)self; (void)_cmd; (void)acct; return NO; }
+static BOOL (*orig_ams_bio_id_valid)(id, SEL);
+static BOOL hook_ams_bio_id_valid(id self, SEL _cmd) { (void)self; (void)_cmd; return NO; }
+static NSInteger (*orig_ams_bio_state_acct)(id, SEL, id);
+static NSInteger hook_ams_bio_state_acct(id self, SEL _cmd, id acct) { (void)self; (void)_cmd; (void)acct; return 0; }
+static BOOL (*orig_ams_bio_action_acct)(id, SEL, NSInteger, id);
+static BOOL hook_ams_bio_action_acct(id self, SEL _cmd, NSInteger action, id acct) { (void)self; (void)_cmd; (void)action; (void)acct; return NO; }
+static BOOL (*orig_ams_bio_action_type)(id, SEL, NSInteger);
+static BOOL hook_ams_bio_action_type(id self, SEL _cmd, NSInteger action) { (void)self; (void)_cmd; (void)action; return NO; }
+
+static void
+install_non_sep_biometrics_hooks(void)
+{
+	if (!(g_is_store_proc || g_is_payment_angel)) {
+		return;
+	}
+	static int hw_checked = 0;
+	static bool is_non_sep = false;
+	if (!hw_checked) {
+		hw_checked = 1;
+		is_non_sep = (rw_fp_probe_apple_hw_iokit() == RW_FP_HW_PROBE_ABSENT);
+	}
+	if (!is_non_sep) {
+		return;
+	}
+	static bool done_la = false;
+	static bool done_ams_bio = false;
+	if (!done_la && objc_getClass("LAContext") != Nil) {
+		done_la = true;
+		int hooked = 0;
+		hooked += rw_hook_method("LAContext", "biometryType", false,
+		    (IMP)hook_la_biometry_type, (IMP *)&orig_la_biometry_type) ? 1 : 0;
+		hooked += rw_hook_method("LAContext", "canEvaluatePolicy:error:", false,
+		    (IMP)hook_la_can_eval, (IMP *)&orig_la_can_eval) ? 1 : 0;
+		hooked += rw_hook_method("LAContext", "evaluatePolicy:localizedReason:reply:", false,
+		    (IMP)hook_la_eval_reason, (IMP *)&orig_la_eval_reason) ? 1 : 0;
+		hooked += rw_hook_method("LAContext", "evaluatePolicy:options:reply:", false,
+		    (IMP)hook_la_eval_options, (IMP *)&orig_la_eval_options) ? 1 : 0;
+		if (hooked > 0) {
+			rw_log("unixnu_auth[%s]: non-SEP LAContext password-fallback hooks armed (%d)\n",
+			    g_proc, hooked);
+		}
+	}
+	if (!done_ams_bio && objc_getClass("AMSBiometrics") != Nil) {
+		done_ams_bio = true;
+		int hooked = 0;
+		hooked += rw_hook_method("AMSBiometrics", "type", true,
+		    (IMP)hook_ams_bio_type, (IMP *)&orig_ams_bio_type) ? 1 : 0;
+		hooked += rw_hook_method("AMSBiometrics", "deviceState", true,
+		    (IMP)hook_ams_bio_dev_state, (IMP *)&orig_ams_bio_dev_state) ? 1 : 0;
+		hooked += rw_hook_method("AMSBiometrics", "isAvailableForAccount:", true,
+		    (IMP)hook_ams_bio_avail_acct, (IMP *)&orig_ams_bio_avail_acct) ? 1 : 0;
+		hooked += rw_hook_method("AMSBiometrics", "isIdentityMapValid", true,
+		    (IMP)hook_ams_bio_id_valid, (IMP *)&orig_ams_bio_id_valid) ? 1 : 0;
+		hooked += rw_hook_method("AMSBiometrics", "stateForAccount:", true,
+		    (IMP)hook_ams_bio_state_acct, (IMP *)&orig_ams_bio_state_acct) ? 1 : 0;
+		hooked += rw_hook_method("AMSBiometrics", "isActionSupported:withAccount:", true,
+		    (IMP)hook_ams_bio_action_acct, (IMP *)&orig_ams_bio_action_acct) ? 1 : 0;
+		hooked += rw_hook_method("AMSBiometrics", "isActionSupportedForType:", true,
+		    (IMP)hook_ams_bio_action_type, (IMP *)&orig_ams_bio_action_type) ? 1 : 0;
+		if (hooked > 0) {
+			rw_log("unixnu_auth[%s]: non-SEP AMSBiometrics password-fallback hooks armed (%d)\n",
+			    g_proc, hooked);
+		}
+	}
+}
+
+/*
+ * ServicesPaymentAngel blue-checkmark hang watchdog + appstored payment-sheet
+ * lifecycle diagnostics.
+ *
+ * After password authentication succeeds and appstored returns authorization
+ * result=0, ServicesPaymentAngel reveals PKGlyphView's checkmark and plays
+ * systemSoundID=1394. When QuartzCore/CAStateController drops the completion
+ * handler, the sheet hangs forever on the blue checkmark and never notifies
+ * appstored. A 1.2s main-thread one-shot watchdog guarantees completion fires
+ * exactly once so ServicesPaymentUI finishes its native dismissal cleanly.
+ */
+static bool
+rw_str_matches_any_ci(const char *s, const char *const *subs, size_t nsubs)
+{
+	if (s == NULL) {
+		return false;
+	}
+	for (size_t i = 0; i < nsubs; i++) {
+		if (subs[i] != NULL && strcasestr(s, subs[i]) != NULL) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void
+rw_dump_objc_methods_matching(Class cls, const char *tag, const char *const *subs, size_t nsubs, int maxLines)
+{
+	if (cls == Nil) {
+		return;
+	}
+	unsigned int count = 0;
+	Method *methods = class_copyMethodList(cls, &count);
+	if (methods == NULL) {
+		return;
+	}
+	int logged = 0;
+	const char *cname = class_getName(cls);
+	for (unsigned int i = 0; i < count && logged < maxLines; i++) {
+		SEL sel = method_getName(methods[i]);
+		const char *sname = sel_getName(sel);
+		if (rw_str_matches_any_ci(sname, subs, nsubs)) {
+			unsigned int nargs = method_getNumberOfArguments(methods[i]);
+			rw_log("unixnu_auth[%s]: %s -[%s %s] (nargs=%u)\n",
+			    g_proc, tag, cname ? cname : "?", sname ? sname : "?", nargs);
+			logged++;
+		}
+	}
+	free(methods);
+}
+
+static void
+rw_dump_loaded_payment_classes_once(void)
+{
+	static int dumped = 0;
+	if (__atomic_exchange_n(&dumped, 1, __ATOMIC_ACQ_REL) != 0) {
+		return;
+	}
+	unsigned int count = 0;
+	Class *classes = objc_copyClassList(&count);
+	if (classes == NULL) {
+		return;
+	}
+	int logged = 0;
+	for (unsigned int i = 0; i < count && logged < 30; i++) {
+		const char *cname = class_getName(classes[i]);
+		if (cname != NULL &&
+		    (strstr(cname, "PaymentSheet") != NULL || strstr(cname, "ServicesPayment") != NULL)) {
+			rw_log("unixnu_auth[%s]: loaded class %s\n", g_proc, cname);
+			logged++;
+		}
+	}
+	free(classes);
+}
+
+#define UNIXNU_CHECKMARK_NOTIFY_NAME "com.apple.ServicesPayment.unixnuCheckmark"
+
+static void (*orig_tl_alert_play_comp)(id, SEL, void (^)(NSInteger, id));
+static void
+hook_tl_alert_play_comp(id self, SEL _cmd, void (^completionHandler)(NSInteger, id))
+{
+	void (*orig_fn)(id, SEL, void (^)(NSInteger, id)) =
+	    __atomic_load_n(&orig_tl_alert_play_comp, __ATOMIC_ACQUIRE);
+	if (!g_is_payment_angel || completionHandler == nil) {
+		if (orig_fn != NULL) {
+			orig_fn(self, _cmd, completionHandler);
+		}
+		return;
+	}
+	rw_log("unixnu_auth[ServicesPaymentAngel]: TLAlert playWithCompletionHandler: watchdog armed (450ms)\n");
+	void (^cb)(NSInteger, id) = [completionHandler copy];
+	__block int32_t fired = 0;
+	void (^wrapped)(NSInteger, id) = ^(NSInteger ctype, id err) {
+		if (__atomic_exchange_n(&fired, 1, __ATOMIC_ACQ_REL) == 0) {
+			cb(ctype, err);
+		}
+	};
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(450LL * NSEC_PER_MSEC)),
+	    dispatch_get_main_queue(), ^{
+		if (__atomic_exchange_n(&fired, 1, __ATOMIC_ACQ_REL) == 0) {
+			rw_log("unixnu_auth[ServicesPaymentAngel]: TLAlert watchdog fired completion\n");
+			cb(0 /* TLAlertPlaybackCompletionTypePlayedAtLeastOnce */, nil);
+		}
+	});
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd, wrapped);
+	} else {
+		wrapped(0, nil);
+	}
+}
+
+static void (*orig_pk_glyph_set_state)(id, SEL, NSInteger, BOOL, void (^)(BOOL));
+static void
+hook_pk_glyph_set_state(id self, SEL _cmd, NSInteger state, BOOL animated, void (^completionHandler)(BOOL))
+{
+	void (*orig_fn)(id, SEL, NSInteger, BOOL, void (^)(BOOL)) =
+	    __atomic_load_n(&orig_pk_glyph_set_state, __ATOMIC_ACQUIRE);
+	rw_log("unixnu_auth[ServicesPaymentAngel]: PKGlyphView setState:%ld animated:%d hasCompletion:%d\n",
+	    (long)state, animated ? 1 : 0, completionHandler != nil ? 1 : 0);
+	if (state == 7) {
+		(void)notify_post(UNIXNU_CHECKMARK_NOTIFY_NAME);
+		static int dumped_delegate = 0;
+		if (__atomic_exchange_n(&dumped_delegate, 1, __ATOMIC_ACQ_REL) == 0) {
+			rw_dump_loaded_payment_classes_once();
+			SEL delSel = sel_registerName("delegate");
+			if ([self respondsToSelector:delSel]) {
+				id del = ((id (*)(id, SEL))objc_msgSend)(self, delSel);
+				if (del != nil) {
+					Class dcls = object_getClass(del);
+					rw_log("unixnu_auth[ServicesPaymentAngel]: PKGlyphView delegate class=%s\n",
+					    dcls ? class_getName(dcls) : "nil");
+					static const char *const kDelSubs[] = {
+						"glyph", "finish", "dismiss", "complete", "success", "done", "anim"
+					};
+					rw_dump_objc_methods_matching(dcls, "glyph_delegate", kDelSubs,
+					    sizeof(kDelSubs) / sizeof(kDelSubs[0]), 30);
+				}
+			}
+		}
+	}
+	if (completionHandler == nil) {
+		if (orig_fn != NULL) {
+			orig_fn(self, _cmd, state, animated, nil);
+		}
+		return;
+	}
+	void (^cb)(BOOL) = [completionHandler copy];
+	__block int32_t fired = 0;
+	void (^wrapped)(BOOL) = ^(BOOL finished) {
+		if (__atomic_exchange_n(&fired, 1, __ATOMIC_ACQ_REL) == 0) {
+			cb(finished);
+		}
+	};
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(500LL * NSEC_PER_MSEC)),
+	    dispatch_get_main_queue(), ^{
+		if (__atomic_exchange_n(&fired, 1, __ATOMIC_ACQ_REL) == 0) {
+			rw_log("unixnu_auth[ServicesPaymentAngel]: PKGlyphView watchdog fired completion (state=%ld)\n",
+			    (long)state);
+			cb(YES);
+		}
+	});
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd, state, animated, wrapped);
+	} else {
+		wrapped(YES);
+	}
+}
+
+/*
+ * appstored checkmark-hang recovery (Wave 12):
+ * Hooks -[SPKPaymentSheet setDelegate:], -[SPKPaymentSheet dismissWithCompletion:],
+ * dynamic delegate class methods (walking superclasses), and PaymentSheetXPCClient
+ * didAuthorizePayment*. After didAuthorizePayment returns 0 and the blue checkmark
+ * plays for 1.6s without native didFinish, calls -[SPKPaymentSheet dismissWithCompletion:]
+ * (with a 400ms fallback) and atomically triggers one didFinish callback on the
+ * delegate so AMSPaymentSheetTask resolves and launches buyProduct #2.
+ */
+struct rw_pending_sheet_slot {
+	void *task_ptr;
+	void *sheet_ptr;
+	uint64_t seq;
+	bool finished;
+};
+static pthread_mutex_t g_pending_sheet_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct rw_pending_sheet_slot g_pending_sheets[8];
+static uint64_t g_pending_sheet_seq = 0;
+static NSMapTable *g_spk_sheet_to_delegate = nil;
+static __weak id g_spk_last_sheet = nil;
+static __weak id g_spk_last_delegate = nil;
+static __weak id g_last_xpc_client = nil;
+static __thread int t_in_recovery_dismiss = 0;
+
+static SEL g_ams_did_finish_sel = NULL;
+static unsigned int g_ams_did_finish_nargs = 0;
+static SEL g_xpc_client_did_finish_sel = NULL;
+static unsigned int g_xpc_client_did_finish_nargs = 0;
+
+struct rw_dyn_pay_hook_entry {
+	Class cls;
+	SEL sel;
+	IMP orig;
+};
+static pthread_mutex_t g_dyn_pay_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct rw_dyn_pay_hook_entry g_dyn_pay_hooks[96];
+static int g_dyn_pay_hook_cnt = 0;
+static Class g_hooked_pay_classes[24];
+static int g_hooked_pay_class_cnt = 0;
+
+static IMP
+rw_dyn_pay_lookup_orig(id self, SEL _cmd)
+{
+	IMP found = NULL;
+	Class c = object_getClass(self);
+	pthread_mutex_lock(&g_dyn_pay_mu);
+	while (c != Nil && found == NULL) {
+		for (int i = 0; i < g_dyn_pay_hook_cnt; i++) {
+			if (g_dyn_pay_hooks[i].cls == c && g_dyn_pay_hooks[i].sel == _cmd) {
+				found = g_dyn_pay_hooks[i].orig;
+				break;
+			}
+		}
+		c = class_getSuperclass(c);
+	}
+	pthread_mutex_unlock(&g_dyn_pay_mu);
+	return found;
+}
+
+static bool
+rw_dyn_pay_hook_method(Class cls, Method m, IMP hookImp)
+{
+	if (cls == Nil || m == NULL || hookImp == NULL) {
+		return false;
+	}
+	SEL sel = method_getName(m);
+	pthread_mutex_lock(&g_dyn_pay_mu);
+	for (int i = 0; i < g_dyn_pay_hook_cnt; i++) {
+		if (g_dyn_pay_hooks[i].cls == cls && g_dyn_pay_hooks[i].sel == sel) {
+			pthread_mutex_unlock(&g_dyn_pay_mu);
+			return false;
+		}
+	}
+	if (g_dyn_pay_hook_cnt >= (int)(sizeof(g_dyn_pay_hooks) / sizeof(g_dyn_pay_hooks[0]))) {
+		pthread_mutex_unlock(&g_dyn_pay_mu);
+		return false;
+	}
+	IMP origImp = method_getImplementation(m);
+	if (origImp == NULL || origImp == hookImp) {
+		pthread_mutex_unlock(&g_dyn_pay_mu);
+		return false;
+	}
+	g_dyn_pay_hooks[g_dyn_pay_hook_cnt].cls = cls;
+	g_dyn_pay_hooks[g_dyn_pay_hook_cnt].sel = sel;
+	g_dyn_pay_hooks[g_dyn_pay_hook_cnt].orig = origImp;
+	g_dyn_pay_hook_cnt++;
+	method_setImplementation(m, hookImp);
+	pthread_mutex_unlock(&g_dyn_pay_mu);
+	return true;
+}
+
+static void
+rw_spk_record_binding(id sheet, id delegate)
+{
+	if (sheet == nil) {
+		return;
+	}
+	pthread_mutex_lock(&g_pending_sheet_mu);
+	if (g_spk_sheet_to_delegate == nil) {
+		g_spk_sheet_to_delegate = [NSMapTable weakToWeakObjectsMapTable];
+	}
+	if (delegate != nil) {
+		[g_spk_sheet_to_delegate setObject:delegate forKey:sheet];
+		g_spk_last_sheet = sheet;
+		g_spk_last_delegate = delegate;
+	} else {
+		[g_spk_sheet_to_delegate removeObjectForKey:sheet];
+	}
+	pthread_mutex_unlock(&g_pending_sheet_mu);
+}
+
+static void
+rw_spk_get_active_binding(id *outDelegate, id *outSheet)
+{
+	id del = nil;
+	id sh = nil;
+	pthread_mutex_lock(&g_pending_sheet_mu);
+	sh = g_spk_last_sheet;
+	del = g_spk_last_delegate;
+	if (sh != nil && del == nil && g_spk_sheet_to_delegate != nil) {
+		del = [g_spk_sheet_to_delegate objectForKey:sh];
+	}
+	pthread_mutex_unlock(&g_pending_sheet_mu);
+	if (outDelegate != NULL) *outDelegate = del;
+	if (outSheet != NULL) *outSheet = sh;
+}
+
+static uint64_t
+rw_pending_sheet_arm(void *task_ptr, void *sheet_ptr)
+{
+	pthread_mutex_lock(&g_pending_sheet_mu);
+	uint64_t seq = ++g_pending_sheet_seq;
+	int slot = (int)(seq & 7u);
+	for (int i = 0; i < 8; i++) {
+		if (g_pending_sheets[i].task_ptr == task_ptr && task_ptr != NULL) {
+			slot = i;
+			break;
+		}
+	}
+	g_pending_sheets[slot].task_ptr = task_ptr;
+	g_pending_sheets[slot].sheet_ptr = sheet_ptr;
+	g_pending_sheets[slot].seq = seq;
+	g_pending_sheets[slot].finished = false;
+	pthread_mutex_unlock(&g_pending_sheet_mu);
+	return seq;
+}
+
+static void
+rw_record_xpc_client(id client)
+{
+	if (client == nil) {
+		return;
+	}
+	pthread_mutex_lock(&g_pending_sheet_mu);
+	g_last_xpc_client = client;
+	pthread_mutex_unlock(&g_pending_sheet_mu);
+}
+
+static id
+rw_get_last_xpc_client(void)
+{
+	id c = nil;
+	pthread_mutex_lock(&g_pending_sheet_mu);
+	c = g_last_xpc_client;
+	pthread_mutex_unlock(&g_pending_sheet_mu);
+	return c;
+}
+
+static bool
+rw_method_has_gpr_only_args(Method m, unsigned int nargs)
+{
+	if (m == NULL || nargs < 2u || nargs > 7u) {
+		return false;
+	}
+	for (unsigned int k = 2u; k < nargs; k++) {
+		char *atype = method_copyArgumentType(m, k);
+		if (atype == NULL) {
+			return false;
+		}
+		char c = atype[0];
+		if (c == 'r' || c == 'n' || c == 'N' || c == 'o' || c == 'O' || c == 'R' || c == 'V') {
+			c = atype[1];
+		}
+		free(atype);
+		bool ok = (c == '@' || c == '#' || c == ':' || c == 'c' || c == 'C' ||
+		    c == 's' || c == 'S' || c == 'i' || c == 'I' || c == 'l' || c == 'L' ||
+		    c == 'q' || c == 'Q' || c == 'B' || c == '^' || c == '*');
+		if (!ok) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static bool
+rw_method_arg_is_nonblock_obj(Method m, unsigned int argIdx)
+{
+	char *atype = method_copyArgumentType(m, argIdx);
+	if (atype == NULL) {
+		return false;
+	}
+	bool ok = (atype[0] == '@' && atype[1] != '?');
+	free(atype);
+	return ok;
+}
+
+static void
+rw_pending_sheet_mark_finished(void *obj_a, void *obj_b)
+{
+	pthread_mutex_lock(&g_pending_sheet_mu);
+	for (int i = 0; i < 8; i++) {
+		if (g_pending_sheets[i].seq == 0 || g_pending_sheets[i].finished) {
+			continue;
+		}
+		if ((obj_a == NULL && obj_b == NULL) ||
+		    (obj_a != NULL && (g_pending_sheets[i].task_ptr == obj_a || g_pending_sheets[i].sheet_ptr == obj_a)) ||
+		    (obj_b != NULL && (g_pending_sheets[i].task_ptr == obj_b || g_pending_sheets[i].sheet_ptr == obj_b))) {
+			g_pending_sheets[i].finished = true;
+		}
+	}
+	pthread_mutex_unlock(&g_pending_sheet_mu);
+}
+
+static bool
+rw_pending_sheet_is_pending(uint64_t seq)
+{
+	bool pending = false;
+	pthread_mutex_lock(&g_pending_sheet_mu);
+	for (int i = 0; i < 8; i++) {
+		if (g_pending_sheets[i].seq == seq && !g_pending_sheets[i].finished) {
+			pending = true;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_pending_sheet_mu);
+	return pending;
+}
+
+static bool
+rw_pending_sheet_claim_recovery(uint64_t seq)
+{
+	bool claimed = false;
+	pthread_mutex_lock(&g_pending_sheet_mu);
+	for (int i = 0; i < 8; i++) {
+		if (g_pending_sheets[i].seq == seq && !g_pending_sheets[i].finished) {
+			g_pending_sheets[i].finished = true;
+			claimed = true;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_pending_sheet_mu);
+	return claimed;
+}
+
+static void
+rw_schedule_appstored_checkmark_recovery(id taskObj, id sheetObj, const char *fromSel)
+{
+	if (taskObj == nil && sheetObj == nil) {
+		return;
+	}
+	if (sheetObj == nil) {
+		id activeDel = nil, activeSheet = nil;
+		rw_spk_get_active_binding(&activeDel, &activeSheet);
+		if (activeSheet != nil) {
+			sheetObj = activeSheet;
+		}
+		if (taskObj == nil && activeDel != nil) {
+			taskObj = activeDel;
+		}
+	}
+	uint64_t seq = rw_pending_sheet_arm((__bridge void *)taskObj, (__bridge void *)sheetObj);
+	__weak id weakTask = taskObj;
+	__weak id weakSheet = sheetObj;
+	const char *selCopy = fromSel ? fromSel : "?";
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(850LL * NSEC_PER_MSEC)),
+	    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+		if (!rw_pending_sheet_is_pending(seq)) {
+			return;
+		}
+		id task = weakTask;
+		id sheet = weakSheet;
+		if (task == nil && sheet == nil) {
+			return;
+		}
+		void (^invokeFinOnce)(const char *) = ^(const char *reason) {
+			if (!rw_pending_sheet_claim_recovery(seq)) {
+				return;
+			}
+			id t = weakTask;
+			id s = weakSheet;
+			id xpcClient = rw_get_last_xpc_client();
+			SEL xpcFinSel = __atomic_load_n(&g_xpc_client_did_finish_sel, __ATOMIC_ACQUIRE);
+			unsigned int xpcFinNargs = __atomic_load_n(&g_xpc_client_did_finish_nargs, __ATOMIC_ACQUIRE);
+			SEL finSel = __atomic_load_n(&g_ams_did_finish_sel, __ATOMIC_ACQUIRE);
+			unsigned int finNargs = __atomic_load_n(&g_ams_did_finish_nargs, __ATOMIC_ACQUIRE);
+			rw_log("unixnu_auth[appstored]: checkmark hang recovery firing (reason=%s from=%s xpcFin=%s/%u amsFin=%s/%u task=%p sheet=%p xpc=%p)\n",
+			    reason ? reason : "?", selCopy,
+			    xpcFinSel ? sel_getName(xpcFinSel) : "none", xpcFinNargs,
+			    finSel ? sel_getName(finSel) : "none", finNargs,
+			    (__bridge void *)t, (__bridge void *)s, (__bridge void *)xpcClient);
+			if (xpcClient != nil && xpcFinSel != NULL && [xpcClient respondsToSelector:xpcFinSel]) {
+				if (xpcFinNargs == 2u) {
+					((void (*)(id, SEL))objc_msgSend)(xpcClient, xpcFinSel);
+				} else if (xpcFinNargs == 3u) {
+					((void (*)(id, SEL, id))objc_msgSend)(xpcClient, xpcFinSel, nil);
+				}
+			}
+			if (t != nil && finSel != NULL && [t respondsToSelector:finSel]) {
+				if (finNargs == 2u) {
+					((void (*)(id, SEL))objc_msgSend)(t, finSel);
+				} else if (finNargs == 3u) {
+					((void (*)(id, SEL, id))objc_msgSend)(t, finSel, s);
+				} else if (finNargs == 4u) {
+					((void (*)(id, SEL, id, id))objc_msgSend)(t, finSel, s, nil);
+				}
+			}
+		};
+		if (sheet != nil) {
+			SEL dismissCompSel = sel_registerName("dismissWithCompletion:");
+			SEL dismissSel = sel_registerName("dismiss");
+			SEL invalSel = sel_registerName("invalidate");
+			if ([sheet respondsToSelector:dismissCompSel]) {
+				rw_log("unixnu_auth[appstored]: checkmark recovery invoking -[SPKPaymentSheet dismissWithCompletion:] (sheet=%p from=%s)\n",
+				    (__bridge void *)sheet, selCopy);
+				dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(300LL * NSEC_PER_MSEC)),
+				    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+					invokeFinOnce("dismiss_timeout_300ms");
+				});
+				t_in_recovery_dismiss++;
+				((void (*)(id, SEL, void (^)(void)))objc_msgSend)(sheet, dismissCompSel, ^{
+					invokeFinOnce("dismiss_completion");
+				});
+				t_in_recovery_dismiss--;
+				return;
+			} else if ([sheet respondsToSelector:dismissSel]) {
+				((void (*)(id, SEL))objc_msgSend)(sheet, dismissSel);
+			} else if ([sheet respondsToSelector:invalSel]) {
+				((void (*)(id, SEL))objc_msgSend)(sheet, invalSel);
+			}
+		}
+		invokeFinOnce("no_dismiss_completion");
+	});
+}
+
+static void hook_dyn_del_auth_3(id self, SEL _cmd, id a1)
+{
+	rw_log("unixnu_auth[appstored]: delegate didAuthorizePayment(3) %s (self=%p a1=%p)\n",
+	    sel_getName(_cmd), (__bridge void *)self, (__bridge void *)a1);
+	IMP orig = rw_dyn_pay_lookup_orig(self, _cmd);
+	if (orig != NULL) ((void (*)(id, SEL, id))orig)(self, _cmd, a1);
+	rw_schedule_appstored_checkmark_recovery(self, a1, sel_getName(_cmd));
+}
+
+static void hook_dyn_del_auth_4(id self, SEL _cmd, id a1, id a2)
+{
+	rw_log("unixnu_auth[appstored]: delegate didAuthorizePayment(4) %s (self=%p a1=%p a2=%p)\n",
+	    sel_getName(_cmd), (__bridge void *)self, (__bridge void *)a1, (__bridge void *)a2);
+	IMP orig = rw_dyn_pay_lookup_orig(self, _cmd);
+	if (orig != NULL) ((void (*)(id, SEL, id, id))orig)(self, _cmd, a1, a2);
+	rw_schedule_appstored_checkmark_recovery(self, a1, sel_getName(_cmd));
+}
+
+static void hook_dyn_del_auth_5(id self, SEL _cmd, id a1, id a2, id a3)
+{
+	rw_log("unixnu_auth[appstored]: delegate didAuthorizePayment(5) %s (self=%p a1=%p a2=%p a3=%p)\n",
+	    sel_getName(_cmd), (__bridge void *)self, (__bridge void *)a1, (__bridge void *)a2, (__bridge void *)a3);
+	IMP orig = rw_dyn_pay_lookup_orig(self, _cmd);
+	if (orig != NULL) ((void (*)(id, SEL, id, id, id))orig)(self, _cmd, a1, a2, a3);
+	rw_schedule_appstored_checkmark_recovery(self, a1, sel_getName(_cmd));
+}
+
+static void hook_dyn_del_fin_2(id self, SEL _cmd)
+{
+	rw_log("unixnu_auth[appstored]: delegate didFinish(2) %s (self=%p)\n", sel_getName(_cmd), (__bridge void *)self);
+	rw_pending_sheet_mark_finished((__bridge void *)self, NULL);
+	IMP orig = rw_dyn_pay_lookup_orig(self, _cmd);
+	if (orig != NULL) ((void (*)(id, SEL))orig)(self, _cmd);
+}
+
+static void hook_dyn_del_fin_3(id self, SEL _cmd, id a1)
+{
+	rw_log("unixnu_auth[appstored]: delegate didFinish(3) %s (self=%p a1=%p)\n",
+	    sel_getName(_cmd), (__bridge void *)self, (__bridge void *)a1);
+	rw_pending_sheet_mark_finished((__bridge void *)self, (__bridge void *)a1);
+	IMP orig = rw_dyn_pay_lookup_orig(self, _cmd);
+	if (orig != NULL) ((void (*)(id, SEL, id))orig)(self, _cmd, a1);
+}
+
+static void hook_dyn_del_fin_4(id self, SEL _cmd, id a1, id a2)
+{
+	long ecode = [a2 isKindOfClass:[NSError class]] ? (long)[(NSError *)a2 code] : 0L;
+	rw_log("unixnu_auth[appstored]: delegate didFinish(4) %s (self=%p a1=%p err=%ld)\n",
+	    sel_getName(_cmd), (__bridge void *)self, (__bridge void *)a1, ecode);
+	rw_pending_sheet_mark_finished((__bridge void *)self, (__bridge void *)a1);
+	IMP orig = rw_dyn_pay_lookup_orig(self, _cmd);
+	if (orig != NULL) ((void (*)(id, SEL, id, id))orig)(self, _cmd, a1, a2);
+}
+
+static id
+rw_arm_checkmark_on_auth_result(id res, id taskObj, id sheetObj, const char *sname)
+{
+	SEL finSel = sel_registerName("addFinishBlock:");
+	if (res != nil && [res respondsToSelector:finSel]) {
+		__weak id wt = taskObj;
+		__weak id ws = sheetObj;
+		const char *sc = sname ? sname : "auth_promise";
+		void (^blk)(id, id) = ^(id r, id err) {
+			(void)r;
+			if (err == nil) {
+				rw_schedule_appstored_checkmark_recovery(wt, ws, sc);
+			}
+		};
+		((void (*)(id, SEL, id))objc_msgSend)(res, finSel, blk);
+	} else {
+		rw_schedule_appstored_checkmark_recovery(taskObj, sheetObj, sname);
+	}
+	return res;
+}
+
+static id hook_dyn_del_auth_id_3(id self, SEL _cmd, void *a1)
+{
+	rw_log("unixnu_auth[appstored]: delegate didAuthorizePayment@(3) %s (self=%p)\n",
+	    sel_getName(_cmd), (__bridge void *)self);
+	IMP orig = rw_dyn_pay_lookup_orig(self, _cmd);
+	id res = orig != NULL ? ((id (*)(id, SEL, void *))orig)(self, _cmd, a1) : nil;
+	return rw_arm_checkmark_on_auth_result(res, self, nil, sel_getName(_cmd));
+}
+
+static id hook_dyn_del_auth_id_4(id self, SEL _cmd, void *a1, void *a2)
+{
+	rw_log("unixnu_auth[appstored]: delegate didAuthorizePayment@(4) %s (self=%p)\n",
+	    sel_getName(_cmd), (__bridge void *)self);
+	IMP orig = rw_dyn_pay_lookup_orig(self, _cmd);
+	id res = orig != NULL ? ((id (*)(id, SEL, void *, void *))orig)(self, _cmd, a1, a2) : nil;
+	return rw_arm_checkmark_on_auth_result(res, self, nil, sel_getName(_cmd));
+}
+
+static id hook_dyn_del_auth_id_5(id self, SEL _cmd, void *a1, void *a2, void *a3)
+{
+	rw_log("unixnu_auth[appstored]: delegate didAuthorizePayment@(5) %s (self=%p)\n",
+	    sel_getName(_cmd), (__bridge void *)self);
+	IMP orig = rw_dyn_pay_lookup_orig(self, _cmd);
+	id res = orig != NULL ? ((id (*)(id, SEL, void *, void *, void *))orig)(self, _cmd, a1, a2, a3) : nil;
+	return rw_arm_checkmark_on_auth_result(res, self, nil, sel_getName(_cmd));
+}
+
+static void hook_xpc_client_auth_2(id self, SEL _cmd)
+{
+	rw_record_xpc_client(self);
+	rw_log("unixnu_auth[appstored]: PaymentSheetXPCClient didAuthorizePayment(2) %s (self=%p)\n",
+	    sel_getName(_cmd), (__bridge void *)self);
+	IMP orig = rw_dyn_pay_lookup_orig(self, _cmd);
+	if (orig != NULL) ((void (*)(id, SEL))orig)(self, _cmd);
+	id del = nil, sh = nil;
+	rw_spk_get_active_binding(&del, &sh);
+	if (del != nil || sh != nil) rw_schedule_appstored_checkmark_recovery(del, sh, sel_getName(_cmd));
+}
+
+static void hook_xpc_client_auth_3(id self, SEL _cmd, void *a1)
+{
+	rw_record_xpc_client(self);
+	rw_log("unixnu_auth[appstored]: PaymentSheetXPCClient didAuthorizePayment(3) %s (self=%p)\n",
+	    sel_getName(_cmd), (__bridge void *)self);
+	IMP orig = rw_dyn_pay_lookup_orig(self, _cmd);
+	if (orig != NULL) ((void (*)(id, SEL, void *))orig)(self, _cmd, a1);
+	id del = nil, sh = nil;
+	rw_spk_get_active_binding(&del, &sh);
+	if (del != nil || sh != nil) {
+		rw_schedule_appstored_checkmark_recovery(del, sh, sel_getName(_cmd));
+	}
+}
+
+static void hook_xpc_client_auth_4(id self, SEL _cmd, void *a1, void *a2)
+{
+	rw_record_xpc_client(self);
+	rw_log("unixnu_auth[appstored]: PaymentSheetXPCClient didAuthorizePayment(4) %s (self=%p)\n",
+	    sel_getName(_cmd), (__bridge void *)self);
+	IMP orig = rw_dyn_pay_lookup_orig(self, _cmd);
+	if (orig != NULL) ((void (*)(id, SEL, void *, void *))orig)(self, _cmd, a1, a2);
+	id del = nil, sh = nil;
+	rw_spk_get_active_binding(&del, &sh);
+	if (del != nil || sh != nil) {
+		rw_schedule_appstored_checkmark_recovery(del, sh, sel_getName(_cmd));
+	}
+}
+
+static void hook_xpc_client_auth_5(id self, SEL _cmd, void *a1, void *a2, void *a3)
+{
+	rw_record_xpc_client(self);
+	rw_log("unixnu_auth[appstored]: PaymentSheetXPCClient didAuthorizePayment(5) %s (self=%p)\n",
+	    sel_getName(_cmd), (__bridge void *)self);
+	IMP orig = rw_dyn_pay_lookup_orig(self, _cmd);
+	if (orig != NULL) ((void (*)(id, SEL, void *, void *, void *))orig)(self, _cmd, a1, a2, a3);
+	id del = nil, sh = nil;
+	rw_spk_get_active_binding(&del, &sh);
+	if (del != nil || sh != nil) {
+		rw_schedule_appstored_checkmark_recovery(del, sh, sel_getName(_cmd));
+	}
+}
+
+static void hook_xpc_client_auth_6(id self, SEL _cmd, void *a1, void *a2, void *a3, void *a4)
+{
+	rw_record_xpc_client(self);
+	rw_log("unixnu_auth[appstored]: PaymentSheetXPCClient didAuthorizePayment(6) %s (self=%p)\n",
+	    sel_getName(_cmd), (__bridge void *)self);
+	IMP orig = rw_dyn_pay_lookup_orig(self, _cmd);
+	if (orig != NULL) ((void (*)(id, SEL, void *, void *, void *, void *))orig)(self, _cmd, a1, a2, a3, a4);
+	id del = nil, sh = nil;
+	rw_spk_get_active_binding(&del, &sh);
+	if (del != nil || sh != nil) {
+		rw_schedule_appstored_checkmark_recovery(del, sh, sel_getName(_cmd));
+	}
+}
+
+static id hook_xpc_client_auth_id_2(id self, SEL _cmd)
+{
+	rw_record_xpc_client(self);
+	rw_log("unixnu_auth[appstored]: PaymentSheetXPCClient didAuthorizePayment@(2) %s (self=%p)\n",
+	    sel_getName(_cmd), (__bridge void *)self);
+	IMP orig = rw_dyn_pay_lookup_orig(self, _cmd);
+	id res = orig != NULL ? ((id (*)(id, SEL))orig)(self, _cmd) : nil;
+	id del = nil, sh = nil;
+	rw_spk_get_active_binding(&del, &sh);
+	return (del != nil || sh != nil) ? rw_arm_checkmark_on_auth_result(res, del, sh, sel_getName(_cmd)) : res;
+}
+
+static id hook_xpc_client_auth_id_3(id self, SEL _cmd, void *a1)
+{
+	rw_record_xpc_client(self);
+	rw_log("unixnu_auth[appstored]: PaymentSheetXPCClient didAuthorizePayment@(3) %s (self=%p)\n",
+	    sel_getName(_cmd), (__bridge void *)self);
+	IMP orig = rw_dyn_pay_lookup_orig(self, _cmd);
+	id res = orig != NULL ? ((id (*)(id, SEL, void *))orig)(self, _cmd, a1) : nil;
+	id del = nil, sh = nil;
+	rw_spk_get_active_binding(&del, &sh);
+	return (del != nil || sh != nil) ? rw_arm_checkmark_on_auth_result(res, del, sh, sel_getName(_cmd)) : res;
+}
+
+static id hook_xpc_client_auth_id_4(id self, SEL _cmd, void *a1, void *a2)
+{
+	rw_record_xpc_client(self);
+	rw_log("unixnu_auth[appstored]: PaymentSheetXPCClient didAuthorizePayment@(4) %s (self=%p)\n",
+	    sel_getName(_cmd), (__bridge void *)self);
+	IMP orig = rw_dyn_pay_lookup_orig(self, _cmd);
+	id res = orig != NULL ? ((id (*)(id, SEL, void *, void *))orig)(self, _cmd, a1, a2) : nil;
+	id del = nil, sh = nil;
+	rw_spk_get_active_binding(&del, &sh);
+	return (del != nil || sh != nil) ? rw_arm_checkmark_on_auth_result(res, del, sh, sel_getName(_cmd)) : res;
+}
+
+static id hook_xpc_client_auth_id_5(id self, SEL _cmd, void *a1, void *a2, void *a3)
+{
+	rw_record_xpc_client(self);
+	rw_log("unixnu_auth[appstored]: PaymentSheetXPCClient didAuthorizePayment@(5) %s (self=%p)\n",
+	    sel_getName(_cmd), (__bridge void *)self);
+	IMP orig = rw_dyn_pay_lookup_orig(self, _cmd);
+	id res = orig != NULL ? ((id (*)(id, SEL, void *, void *, void *))orig)(self, _cmd, a1, a2, a3) : nil;
+	id del = nil, sh = nil;
+	rw_spk_get_active_binding(&del, &sh);
+	return (del != nil || sh != nil) ? rw_arm_checkmark_on_auth_result(res, del, sh, sel_getName(_cmd)) : res;
+}
+
+static id hook_xpc_client_auth_id_6(id self, SEL _cmd, void *a1, void *a2, void *a3, void *a4)
+{
+	rw_record_xpc_client(self);
+	rw_log("unixnu_auth[appstored]: PaymentSheetXPCClient didAuthorizePayment@(6) %s (self=%p)\n",
+	    sel_getName(_cmd), (__bridge void *)self);
+	IMP orig = rw_dyn_pay_lookup_orig(self, _cmd);
+	id res = orig != NULL ? ((id (*)(id, SEL, void *, void *, void *, void *))orig)(self, _cmd, a1, a2, a3, a4) : nil;
+	id del = nil, sh = nil;
+	rw_spk_get_active_binding(&del, &sh);
+	return (del != nil || sh != nil) ? rw_arm_checkmark_on_auth_result(res, del, sh, sel_getName(_cmd)) : res;
+}
+
+static void hook_xpc_client_fin_2(id self, SEL _cmd)
+{
+	rw_record_xpc_client(self);
+	rw_log("unixnu_auth[appstored]: PaymentSheetXPCClient didFinish(2) %s (self=%p)\n",
+	    sel_getName(_cmd), (__bridge void *)self);
+	rw_pending_sheet_mark_finished(NULL, NULL);
+	IMP orig = rw_dyn_pay_lookup_orig(self, _cmd);
+	if (orig != NULL) ((void (*)(id, SEL))orig)(self, _cmd);
+}
+
+static void hook_xpc_client_fin_3(id self, SEL _cmd, void *a1)
+{
+	rw_record_xpc_client(self);
+	rw_log("unixnu_auth[appstored]: PaymentSheetXPCClient didFinish(3) %s (self=%p)\n",
+	    sel_getName(_cmd), (__bridge void *)self);
+	rw_pending_sheet_mark_finished(NULL, NULL);
+	IMP orig = rw_dyn_pay_lookup_orig(self, _cmd);
+	if (orig != NULL) ((void (*)(id, SEL, void *))orig)(self, _cmd, a1);
+}
+
+static void hook_xpc_client_fin_4(id self, SEL _cmd, void *a1, void *a2)
+{
+	rw_record_xpc_client(self);
+	rw_log("unixnu_auth[appstored]: PaymentSheetXPCClient didFinish(4) %s (self=%p)\n",
+	    sel_getName(_cmd), (__bridge void *)self);
+	rw_pending_sheet_mark_finished(NULL, NULL);
+	IMP orig = rw_dyn_pay_lookup_orig(self, _cmd);
+	if (orig != NULL) ((void (*)(id, SEL, void *, void *))orig)(self, _cmd, a1, a2);
+}
+
+static void
+rw_scan_and_hook_xpc_client_classes(void)
+{
+	static const char *const kPaySubs[] = {
+		"payment", "sheet", "auth", "finish", "dismiss", "cancel", "complete", "delegate", "angel", "error", "result"
+	};
+	unsigned int ccnt = 0;
+	Class *clist = objc_copyClassList(&ccnt);
+	if (clist == NULL) {
+		return;
+	}
+	for (unsigned int ci = 0; ci < ccnt; ci++) {
+		Class xpcCls = clist[ci];
+		const char *cname = class_getName(xpcCls);
+		if (cname == NULL || strstr(cname, "PaymentSheetXPCClient") == NULL) {
+			continue;
+		}
+		bool already = false;
+		pthread_mutex_lock(&g_dyn_pay_mu);
+		for (int i = 0; i < g_hooked_pay_class_cnt; i++) {
+			if (g_hooked_pay_classes[i] == xpcCls) {
+				already = true;
+				break;
+			}
+		}
+		if (!already && g_hooked_pay_class_cnt < (int)(sizeof(g_hooked_pay_classes) / sizeof(g_hooked_pay_classes[0]))) {
+			g_hooked_pay_classes[g_hooked_pay_class_cnt++] = xpcCls;
+		}
+		pthread_mutex_unlock(&g_dyn_pay_mu);
+		if (already) {
+			continue;
+		}
+		rw_dump_objc_methods_matching(xpcCls, cname, kPaySubs,
+		    sizeof(kPaySubs) / sizeof(kPaySubs[0]), 48);
+		unsigned int mcnt = 0;
+		Method *mlist = class_copyMethodList(xpcCls, &mcnt);
+		for (unsigned int i = 0; i < mcnt && mlist != NULL; i++) {
+			SEL sel = method_getName(mlist[i]);
+			const char *sname = sel_getName(sel);
+			if (sname == NULL) continue;
+			unsigned int nargs = method_getNumberOfArguments(mlist[i]);
+			if (!rw_method_has_gpr_only_args(mlist[i], nargs)) continue;
+			char *rtype = method_copyReturnType(mlist[i]);
+			bool is_void = (rtype != NULL && rtype[0] == 'v');
+			bool is_id = (rtype != NULL && rtype[0] == '@');
+			if (rtype != NULL) free(rtype);
+			if (!is_void && !is_id) continue;
+			if (strcasestr(sname, "Authorize") != NULL &&
+			    strcasestr(sname, "Error") == NULL && strcasestr(sname, "Cancel") == NULL) {
+				IMP h = NULL;
+				if (is_void) {
+					if (nargs == 2u) h = (IMP)hook_xpc_client_auth_2;
+					else if (nargs == 3u) h = (IMP)hook_xpc_client_auth_3;
+					else if (nargs == 4u) h = (IMP)hook_xpc_client_auth_4;
+					else if (nargs == 5u) h = (IMP)hook_xpc_client_auth_5;
+					else if (nargs == 6u) h = (IMP)hook_xpc_client_auth_6;
+				} else if (is_id) {
+					if (nargs == 2u) h = (IMP)hook_xpc_client_auth_id_2;
+					else if (nargs == 3u) h = (IMP)hook_xpc_client_auth_id_3;
+					else if (nargs == 4u) h = (IMP)hook_xpc_client_auth_id_4;
+					else if (nargs == 5u) h = (IMP)hook_xpc_client_auth_id_5;
+					else if (nargs == 6u) h = (IMP)hook_xpc_client_auth_id_6;
+				}
+				if (h != NULL && rw_dyn_pay_hook_method(xpcCls, mlist[i], h)) {
+					rw_log("unixnu_auth[appstored]: hooked %s -[%s] (auth%s%u)\n",
+					    cname, sname, is_id ? "@" : "", nargs);
+				}
+			} else if (is_void && (strcasestr(sname, "Finish") != NULL || strcasestr(sname, "Dismiss") != NULL ||
+			    strcasestr(sname, "Cancel") != NULL)) {
+				IMP h = NULL;
+				if (nargs == 2u) h = (IMP)hook_xpc_client_fin_2;
+				else if (nargs == 3u) h = (IMP)hook_xpc_client_fin_3;
+				else if (nargs == 4u) h = (IMP)hook_xpc_client_fin_4;
+				if (h != NULL && rw_dyn_pay_hook_method(xpcCls, mlist[i], h)) {
+					bool is_cancel = (strcasestr(sname, "Cancel") != NULL);
+					bool safe_direct_call = (nargs == 2u) ||
+					    (nargs == 3u && rw_method_arg_is_nonblock_obj(mlist[i], 2u) &&
+					     (strcasestr(sname, "Error") != NULL || strcasestr(sname, "Finish") != NULL));
+					if (!is_cancel && safe_direct_call) {
+						SEL curSel = __atomic_load_n(&g_xpc_client_did_finish_sel, __ATOMIC_ACQUIRE);
+						unsigned int curNargs = __atomic_load_n(&g_xpc_client_did_finish_nargs, __ATOMIC_ACQUIRE);
+						if (curSel == NULL || (nargs == 2u && curNargs != 2u)) {
+							__atomic_store_n(&g_xpc_client_did_finish_nargs, nargs, __ATOMIC_RELEASE);
+							__atomic_store_n(&g_xpc_client_did_finish_sel, sel, __ATOMIC_RELEASE);
+						}
+					}
+					rw_log("unixnu_auth[appstored]: hooked %s -[%s] (fin%u)\n",
+					    cname, sname, nargs);
+				}
+			}
+		}
+		if (mlist != NULL) free(mlist);
+	}
+	free(clist);
+}
+
+static void
+rw_inspect_and_hook_payment_delegate_class(Class startCls)
+{
+	if (startCls == Nil) {
+		return;
+	}
+	static const char *const kDelPaySubs[] = {
+		"payment", "sheet", "auth", "finish", "dismiss", "cancel", "error", "result"
+	};
+	Class nsObjCls = [NSObject class];
+	for (Class cls = startCls; cls != Nil && cls != nsObjCls; cls = class_getSuperclass(cls)) {
+		bool already = false;
+		pthread_mutex_lock(&g_dyn_pay_mu);
+		for (int i = 0; i < g_hooked_pay_class_cnt; i++) {
+			if (g_hooked_pay_classes[i] == cls) {
+				already = true;
+				break;
+			}
+		}
+		if (!already && g_hooked_pay_class_cnt < (int)(sizeof(g_hooked_pay_classes) / sizeof(g_hooked_pay_classes[0]))) {
+			g_hooked_pay_classes[g_hooked_pay_class_cnt++] = cls;
+		}
+		pthread_mutex_unlock(&g_dyn_pay_mu);
+		if (already) {
+			continue;
+		}
+		const char *cname = class_getName(cls);
+		rw_dump_objc_methods_matching(cls, cname ? cname : "delegate", kDelPaySubs,
+		    sizeof(kDelPaySubs) / sizeof(kDelPaySubs[0]), 40);
+		unsigned int mcnt = 0;
+		Method *mlist = class_copyMethodList(cls, &mcnt);
+		int hooked = 0;
+		for (int pass = 0; pass < 2 && mlist != NULL; pass++) {
+			for (unsigned int i = 0; i < mcnt; i++) {
+				SEL sel = method_getName(mlist[i]);
+				const char *sname = sel_getName(sel);
+				if (sname == NULL) continue;
+				bool is_ps = (strncmp(sname, "paymentSheet", 12) == 0);
+				if ((pass == 0 && !is_ps) || (pass == 1 && is_ps)) continue;
+				char *rtype = method_copyReturnType(mlist[i]);
+				bool is_void = (rtype != NULL && rtype[0] == 'v');
+				bool is_id = (rtype != NULL && rtype[0] == '@');
+				if (rtype != NULL) free(rtype);
+				if (!is_void && !is_id) continue;
+				unsigned int nargs = method_getNumberOfArguments(mlist[i]);
+				if (!rw_method_has_gpr_only_args(mlist[i], nargs)) continue;
+				if (strcasestr(sname, "AuthorizePayment") != NULL &&
+				    strcasestr(sname, "Error") == NULL && strcasestr(sname, "Cancel") == NULL) {
+					IMP h = NULL;
+					if (is_void) {
+						if (nargs == 3u) h = (IMP)hook_dyn_del_auth_3;
+						else if (nargs == 4u) h = (IMP)hook_dyn_del_auth_4;
+						else if (nargs == 5u) h = (IMP)hook_dyn_del_auth_5;
+					} else if (is_id) {
+						if (nargs == 3u) h = (IMP)hook_dyn_del_auth_id_3;
+						else if (nargs == 4u) h = (IMP)hook_dyn_del_auth_id_4;
+						else if (nargs == 5u) h = (IMP)hook_dyn_del_auth_id_5;
+					}
+					if (h != NULL && rw_dyn_pay_hook_method(cls, mlist[i], h)) {
+						hooked++;
+						rw_log("unixnu_auth[appstored]: hooked delegate -[%s %s] (auth%s%u)\n",
+						    cname ? cname : "?", sname, is_id ? "@" : "", nargs);
+					}
+				} else if (is_void && (strcasestr(sname, "DidFinish") != NULL || strcasestr(sname, "didFinish") != NULL ||
+				    strcasestr(sname, "DidCancel") != NULL || strcasestr(sname, "didCancel") != NULL)) {
+					IMP h = NULL;
+					if (nargs == 2u) h = (IMP)hook_dyn_del_fin_2;
+					else if (nargs == 3u) h = (IMP)hook_dyn_del_fin_3;
+					else if (nargs == 4u) h = (IMP)hook_dyn_del_fin_4;
+					if (h != NULL && rw_dyn_pay_hook_method(cls, mlist[i], h)) {
+						hooked++;
+						bool is_err_or_cancel = (strcasestr(sname, "Error") != NULL || strcasestr(sname, "Cancel") != NULL);
+						if (!is_err_or_cancel) {
+							SEL curFin = __atomic_load_n(&g_ams_did_finish_sel, __ATOMIC_ACQUIRE);
+							unsigned int curNargs = __atomic_load_n(&g_ams_did_finish_nargs, __ATOMIC_ACQUIRE);
+							bool take = (curFin == NULL) ||
+							    (nargs == 3u && curNargs != 3u) ||
+							    (strcmp(sname, "paymentSheetDidFinish:") == 0);
+							if (take) {
+								__atomic_store_n(&g_ams_did_finish_nargs, nargs, __ATOMIC_RELEASE);
+								__atomic_store_n(&g_ams_did_finish_sel, sel, __ATOMIC_RELEASE);
+							}
+						}
+						rw_log("unixnu_auth[appstored]: hooked delegate -[%s %s] (fin%u)\n",
+						    cname ? cname : "?", sname, nargs);
+					}
+				}
+			}
+		}
+		if (mlist != NULL) free(mlist);
+		if (hooked > 0) {
+			SEL finSel = __atomic_load_n(&g_ams_did_finish_sel, __ATOMIC_ACQUIRE);
+			rw_log("unixnu_auth[appstored]: delegate %s dynamic hooks armed (%d, finSel=%s)\n",
+			    cname ? cname : "?", hooked, finSel ? sel_getName(finSel) : "none");
+		}
+	}
+}
+
+static void (*orig_spk_set_delegate)(id, SEL, id);
+static void
+hook_spk_set_delegate(id self, SEL _cmd, id delegate)
+{
+	void (*orig_fn)(id, SEL, id) = __atomic_load_n(&orig_spk_set_delegate, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd, delegate);
+	}
+	rw_spk_record_binding(self, delegate);
+	Class dcls = delegate != nil ? object_getClass(delegate) : Nil;
+	rw_log("unixnu_auth[appstored]: SPKPaymentSheet setDelegate: sheet=%p delegate=%p (%s)\n",
+	    (__bridge void *)self, (__bridge void *)delegate, dcls ? class_getName(dcls) : "nil");
+	if (dcls != Nil) {
+		rw_inspect_and_hook_payment_delegate_class(dcls);
+	}
+	if (delegate != nil) {
+		rw_scan_and_hook_xpc_client_classes();
+	}
+}
+
+static void (*orig_spk_dismiss_completion)(id, SEL, void (^)(void));
+static void
+hook_spk_dismiss_completion(id self, SEL _cmd, void (^completion)(void))
+{
+	bool is_native = (t_in_recovery_dismiss == 0);
+	rw_log("unixnu_auth[appstored]: SPKPaymentSheet dismissWithCompletion: (self=%p native=%d hasComp=%d)\n",
+	    (__bridge void *)self, is_native ? 1 : 0, completion != nil ? 1 : 0);
+	if (is_native) {
+		rw_pending_sheet_mark_finished((__bridge void *)self, NULL);
+	}
+	void (*orig_fn)(id, SEL, void (^)(void)) = __atomic_load_n(&orig_spk_dismiss_completion, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd, completion);
+	}
+}
+
+static void (*orig_spk_auth_3)(id, SEL, void *);
+static void hook_spk_auth_3(id self, SEL _cmd, void *a1)
+{
+	rw_log("unixnu_auth[appstored]: SPK didAuthorizePayment(3) %s (self=%p)\n",
+	    sel_getName(_cmd), (__bridge void *)self);
+	void (*orig_fn)(id, SEL, void *) = __atomic_load_n(&orig_spk_auth_3, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) orig_fn(self, _cmd, a1);
+	id del = nil, sh = nil;
+	rw_spk_get_active_binding(&del, &sh);
+	rw_schedule_appstored_checkmark_recovery(del, self, sel_getName(_cmd));
+}
+
+static void (*orig_spk_auth_4)(id, SEL, void *, void *);
+static void hook_spk_auth_4(id self, SEL _cmd, void *a1, void *a2)
+{
+	rw_log("unixnu_auth[appstored]: SPK didAuthorizePayment(4) %s (self=%p)\n",
+	    sel_getName(_cmd), (__bridge void *)self);
+	void (*orig_fn)(id, SEL, void *, void *) = __atomic_load_n(&orig_spk_auth_4, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) orig_fn(self, _cmd, a1, a2);
+	id del = nil, sh = nil;
+	rw_spk_get_active_binding(&del, &sh);
+	rw_schedule_appstored_checkmark_recovery(del, self, sel_getName(_cmd));
+}
+
+static void (*orig_spk_auth_5)(id, SEL, void *, void *, void *);
+static void hook_spk_auth_5(id self, SEL _cmd, void *a1, void *a2, void *a3)
+{
+	rw_log("unixnu_auth[appstored]: SPK didAuthorizePayment(5) %s (self=%p)\n",
+	    sel_getName(_cmd), (__bridge void *)self);
+	void (*orig_fn)(id, SEL, void *, void *, void *) = __atomic_load_n(&orig_spk_auth_5, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) orig_fn(self, _cmd, a1, a2, a3);
+	id del = nil, sh = nil;
+	rw_spk_get_active_binding(&del, &sh);
+	rw_schedule_appstored_checkmark_recovery(del, self, sel_getName(_cmd));
+}
+
+static void (*orig_spk_auth_6)(id, SEL, void *, void *, void *, void *);
+static void hook_spk_auth_6(id self, SEL _cmd, void *a1, void *a2, void *a3, void *a4)
+{
+	rw_log("unixnu_auth[appstored]: SPK didAuthorizePayment(6) %s (self=%p)\n",
+	    sel_getName(_cmd), (__bridge void *)self);
+	void (*orig_fn)(id, SEL, void *, void *, void *, void *) = __atomic_load_n(&orig_spk_auth_6, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) orig_fn(self, _cmd, a1, a2, a3, a4);
+	id del = nil, sh = nil;
+	rw_spk_get_active_binding(&del, &sh);
+	rw_schedule_appstored_checkmark_recovery(del, self, sel_getName(_cmd));
+}
+
+static void (*orig_spk_did_finish)(id, SEL, id);
+static void
+hook_spk_did_finish(id self, SEL _cmd, id arg)
+{
+	rw_log("unixnu_auth[%s]: SPKPaymentSheet %s (self=%p arg=%p)\n",
+	    g_proc, sel_getName(_cmd), (__bridge void *)self, (__bridge void *)arg);
+	rw_pending_sheet_mark_finished((__bridge void *)self, (__bridge void *)arg);
+	void (*orig_fn)(id, SEL, id) = __atomic_load_n(&orig_spk_did_finish, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd, arg);
+	}
+}
+
+static void (*orig_psvc_dismiss)(id, SEL, BOOL, void (^)(void));
+static void
+hook_psvc_dismiss(id self, SEL _cmd, BOOL animated, void (^completion)(void))
+{
+	rw_log("unixnu_auth[ServicesPaymentAngel]: PaymentSheetViewController dismissViewControllerAnimated:%d\n",
+	    animated ? 1 : 0);
+	void (*orig_fn)(id, SEL, BOOL, void (^)(void)) = __atomic_load_n(&orig_psvc_dismiss, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd, animated, completion);
+	}
+}
+
+/*
+ * Preferences StorageData.framework (STStorageDiskMonitor / STStorageSpace)
+ * ivar + method hooks (Wave 12): fixes intra-DSC MGCopyAnswer("DiskUsage")
+ * returning 7GB rootfs and causing -73.69GB of 7GB used.
+ */
+static void
+rw_dump_objc_class_layout_once(Class cls, const char *label)
+{
+	if (cls == Nil) {
+		return;
+	}
+	static Class dumped_cls[8];
+	static int dumped_cnt = 0;
+	for (int i = 0; i < dumped_cnt; i++) {
+		if (dumped_cls[i] == cls) {
+			return;
+		}
+	}
+	if (dumped_cnt < 8) {
+		dumped_cls[dumped_cnt++] = cls;
+	}
+	const char *cname = label ? label : class_getName(cls);
+	unsigned int icnt = 0;
+	Ivar *ivars = class_copyIvarList(cls, &icnt);
+	for (unsigned int i = 0; i < icnt && i < 40u; i++) {
+		const char *iname = ivar_getName(ivars[i]);
+		const char *itype = ivar_getTypeEncoding(ivars[i]);
+		ptrdiff_t off = ivar_getOffset(ivars[i]);
+		rw_log("unixnu_auth[Preferences]: %s ivar[%u] %s type=%s off=%ld\n",
+		    cname ? cname : "?", i, iname ? iname : "?", itype ? itype : "?", (long)off);
+	}
+	if (ivars != NULL) free(ivars);
+	unsigned int mcnt = 0;
+	Method *mlist = class_copyMethodList(cls, &mcnt);
+	for (unsigned int i = 0; i < mcnt && i < 40u; i++) {
+		SEL sel = method_getName(mlist[i]);
+		const char *enc = method_getTypeEncoding(mlist[i]);
+		rw_log("unixnu_auth[Preferences]: %s -[%s] enc=%s\n",
+		    cname ? cname : "?", sel ? sel_getName(sel) : "?", enc ? enc : "?");
+	}
+	if (mlist != NULL) free(mlist);
+	Class metaCls = object_getClass((id)cls);
+	if (metaCls != Nil) {
+		unsigned int cmcnt = 0;
+		Method *cmlist = class_copyMethodList(metaCls, &cmcnt);
+		for (unsigned int i = 0; i < cmcnt && i < 40u; i++) {
+			SEL sel = method_getName(cmlist[i]);
+			const char *enc = method_getTypeEncoding(cmlist[i]);
+			rw_log("unixnu_auth[Preferences]: %s +[%s] enc=%s\n",
+			    cname ? cname : "?", sel ? sel_getName(sel) : "?", enc ? enc : "?");
+		}
+		if (cmlist != NULL) free(cmlist);
+	}
+}
+
+static void
+rw_fix_storage_space_ivars(id space)
+{
+	if (space == nil) {
+		return;
+	}
+	unsigned long long fixed = rw_compute_fixed_total_disk_cap();
+	if (fixed < 20000000000ULL) {
+		return;
+	}
+	int64_t *totalPtr = NULL;
+	int64_t *usedPtr = NULL;
+	int64_t *availPtr = NULL;
+	int64_t *freePtr = NULL;
+	Class nsObjCls = [NSObject class];
+	for (Class cls = object_getClass(space); cls != Nil && cls != nsObjCls; cls = class_getSuperclass(cls)) {
+		unsigned int icnt = 0;
+		Ivar *ivars = class_copyIvarList(cls, &icnt);
+		for (unsigned int i = 0; i < icnt && ivars != NULL; i++) {
+			const char *iname = ivar_getName(ivars[i]);
+			const char *itype = ivar_getTypeEncoding(ivars[i]);
+			if (iname == NULL || itype == NULL || (itype[0] != 'q' && itype[0] != 'Q')) {
+				continue;
+			}
+			int64_t *ptr = (int64_t *)((uint8_t *)(__bridge void *)space + ivar_getOffset(ivars[i]));
+			if (totalPtr == NULL && (strstr(iname, "total") != NULL || strstr(iname, "Total") != NULL)) {
+				totalPtr = ptr;
+			} else if (usedPtr == NULL && (strstr(iname, "used") != NULL || strstr(iname, "Used") != NULL)) {
+				usedPtr = ptr;
+			} else if (availPtr == NULL && (strstr(iname, "avail") != NULL || strstr(iname, "Avail") != NULL)) {
+				availPtr = ptr;
+			} else if (freePtr == NULL && (strstr(iname, "free") != NULL || strstr(iname, "Free") != NULL)) {
+				freePtr = ptr;
+			}
+		}
+		if (ivars != NULL) free(ivars);
+	}
+	int64_t oldTotal = totalPtr != NULL ? *totalPtr : 0LL;
+	int64_t oldUsed = usedPtr != NULL ? *usedPtr : 0LL;
+	int64_t oldAvail = availPtr != NULL ? *availPtr : 0LL;
+	int64_t oldFree = freePtr != NULL ? *freePtr : 0LL;
+	bool badTotal = (totalPtr != NULL && oldTotal > 0LL && oldTotal < 20000000000LL);
+	bool badUsed = (usedPtr != NULL && oldUsed < 0LL);
+	if (!badTotal && !badUsed) {
+		return;
+	}
+	if (totalPtr != NULL && oldTotal < 20000000000LL) {
+		*totalPtr = (int64_t)fixed;
+	}
+	int64_t newTotal = totalPtr != NULL ? *totalPtr : (int64_t)fixed;
+	int64_t availForUsed = (availPtr != NULL && oldAvail > 0LL) ? oldAvail : (freePtr != NULL && oldFree > 0LL ? oldFree : 0LL);
+	int64_t newUsed = oldUsed;
+	if (usedPtr != NULL) {
+		newUsed = newTotal - availForUsed;
+		if (newUsed < 0LL) newUsed = 0LL;
+		*usedPtr = newUsed;
+	}
+	if (__atomic_fetch_add(&g_disk_usage_fix_log_cnt, 1, __ATOMIC_RELAXED) < 8) {
+		rw_log("unixnu_auth[Preferences]: STStorageSpace ivars total=%lld->%lld avail=%lld free=%lld used=%lld->%lld\n",
+		    oldTotal, newTotal, oldAvail, oldFree, oldUsed, newUsed);
+	}
+}
+
+static void
+rw_fix_storage_monitor_ivars(id mon)
+{
+	if (mon == nil) {
+		return;
+	}
+	unsigned long long fixed = rw_compute_fixed_total_disk_cap();
+	if (fixed < 20000000000ULL) {
+		return;
+	}
+	Class spaceCls = objc_getClass("STStorageSpace");
+	Class nsObjCls = [NSObject class];
+	for (Class cls = object_getClass(mon); cls != Nil && cls != nsObjCls; cls = class_getSuperclass(cls)) {
+		unsigned int icnt = 0;
+		Ivar *ivars = class_copyIvarList(cls, &icnt);
+		for (unsigned int i = 0; i < icnt && ivars != NULL; i++) {
+			const char *iname = ivar_getName(ivars[i]);
+			const char *itype = ivar_getTypeEncoding(ivars[i]);
+			if (iname == NULL || itype == NULL) {
+				continue;
+			}
+			if ((itype[0] == 'q' || itype[0] == 'Q') &&
+			    (strcasestr(iname, "deviceSize") != NULL || strcasestr(iname, "total") != NULL ||
+			     strcasestr(iname, "diskSize") != NULL || strcasestr(iname, "capacity") != NULL)) {
+				int64_t *ptr = (int64_t *)((uint8_t *)(__bridge void *)mon + ivar_getOffset(ivars[i]));
+				int64_t oldv = *ptr;
+				if (oldv > 0LL && oldv < 20000000000LL) {
+					*ptr = (int64_t)fixed;
+					if (__atomic_fetch_add(&g_disk_usage_fix_log_cnt, 1, __ATOMIC_RELAXED) < 8) {
+						rw_log("unixnu_auth[Preferences]: STStorageDiskMonitor ivar %s %lld -> %llu\n",
+						    iname, oldv, fixed);
+					}
+				}
+			} else if (itype[0] == '@' && spaceCls != Nil) {
+				id child = object_getIvar(mon, ivars[i]);
+				if (child != nil && [child isKindOfClass:spaceCls]) {
+					rw_fix_storage_space_ivars(child);
+				}
+			}
+		}
+		if (ivars != NULL) free(ivars);
+	}
+}
+
+static rw_objc_init_fn_t orig_st_mon_init = NULL;
+static id __attribute__((ns_returns_retained))
+hook_st_mon_init(__attribute__((ns_consumed)) id self, SEL _cmd)
+{
+	rw_objc_init_fn_t orig_fn = __atomic_load_n(&orig_st_mon_init, __ATOMIC_ACQUIRE);
+	id r = orig_fn != NULL ? orig_fn(self, _cmd) : self;
+	if (r != nil) {
+		rw_fix_storage_monitor_ivars(r);
+	}
+	return r;
+}
+
+struct rw_st_void0_entry {
+	SEL sel;
+	void (*orig)(id, SEL);
+};
+static struct rw_st_void0_entry g_st_mon_void0_hooks[12];
+static volatile int g_st_mon_void0_cnt = 0;
+
+static void
+hook_st_mon_void0(id self, SEL _cmd)
+{
+	rw_fix_storage_monitor_ivars(self);
+	int cnt = __atomic_load_n(&g_st_mon_void0_cnt, __ATOMIC_ACQUIRE);
+	void (*orig_fn)(id, SEL) = NULL;
+	for (int i = 0; i < cnt; i++) {
+		if (g_st_mon_void0_hooks[i].sel == _cmd) {
+			orig_fn = g_st_mon_void0_hooks[i].orig;
+			break;
+		}
+	}
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd);
+	}
+	rw_fix_storage_monitor_ivars(self);
+}
+
+static id (*orig_st_mon_storage_space)(id, SEL);
+static id
+hook_st_mon_storage_space(id self, SEL _cmd)
+{
+	id (*orig_fn)(id, SEL) = __atomic_load_n(&orig_st_mon_storage_space, __ATOMIC_ACQUIRE);
+	id res = orig_fn != NULL ? orig_fn(self, _cmd) : nil;
+	if (res != nil) {
+		rw_fix_storage_space_ivars(res);
+	}
+	return res;
+}
+
+static long long (*orig_st_device_size)(id, SEL);
+static long long
+hook_st_device_size(id self, SEL _cmd)
+{
+	rw_fix_storage_monitor_ivars(self);
+	long long (*orig_fn)(id, SEL) = __atomic_load_n(&orig_st_device_size, __ATOMIC_ACQUIRE);
+	long long sz = orig_fn != NULL ? orig_fn(self, _cmd) : 0LL;
+	if (sz > 0LL && sz < 20000000000LL) {
+		unsigned long long fixed = rw_compute_fixed_total_disk_cap();
+		if (fixed > (unsigned long long)sz) {
+			if (__atomic_fetch_add(&g_disk_usage_fix_log_cnt, 1, __ATOMIC_RELAXED) < 8) {
+				rw_log("unixnu_auth[Preferences]: STStorageDiskMonitor deviceSize %lld -> %llu\n", sz, fixed);
+			}
+			return (long long)fixed;
+		}
+	}
+	return sz;
+}
+
+static long long (*orig_st_space_total_bytes)(id, SEL);
+static long long
+hook_st_space_total_bytes(id self, SEL _cmd)
+{
+	rw_fix_storage_space_ivars(self);
+	long long (*orig_fn)(id, SEL) = __atomic_load_n(&orig_st_space_total_bytes, __ATOMIC_ACQUIRE);
+	long long sz = orig_fn != NULL ? orig_fn(self, _cmd) : 0LL;
+	if (sz > 0LL && sz < 20000000000LL) {
+		unsigned long long fixed = rw_compute_fixed_total_disk_cap();
+		if (fixed > (unsigned long long)sz) {
+			if (__atomic_fetch_add(&g_disk_usage_fix_log_cnt, 1, __ATOMIC_RELAXED) < 8) {
+				rw_log("unixnu_auth[Preferences]: STStorageSpace totalBytes %lld -> %llu\n", sz, fixed);
+			}
+			return (long long)fixed;
+		}
+	}
+	return sz;
+}
+
+static long long (*orig_st_space_used_bytes)(id, SEL);
+static long long
+hook_st_space_used_bytes(id self, SEL _cmd)
+{
+	rw_fix_storage_space_ivars(self);
+	long long (*orig_fn)(id, SEL) = __atomic_load_n(&orig_st_space_used_bytes, __ATOMIC_ACQUIRE);
+	long long sz = orig_fn != NULL ? orig_fn(self, _cmd) : 0LL;
+	if (sz < 0LL) {
+		if (__atomic_fetch_add(&g_disk_usage_fix_log_cnt, 1, __ATOMIC_RELAXED) < 8) {
+			rw_log("unixnu_auth[Preferences]: STStorageSpace usedBytes clamped %lld -> 0\n", sz);
+		}
+		return 0LL;
+	}
+	return sz;
+}
+
+static long long (*orig_st_space_avail_bytes)(id, SEL);
+static long long
+hook_st_space_avail_bytes(id self, SEL _cmd)
+{
+	rw_fix_storage_space_ivars(self);
+	long long (*orig_fn)(id, SEL) = __atomic_load_n(&orig_st_space_avail_bytes, __ATOMIC_ACQUIRE);
+	return orig_fn != NULL ? orig_fn(self, _cmd) : 0LL;
+}
+
+static long long (*orig_st_space_free_bytes)(id, SEL);
+static long long
+hook_st_space_free_bytes(id self, SEL _cmd)
+{
+	rw_fix_storage_space_ivars(self);
+	long long (*orig_fn)(id, SEL) = __atomic_load_n(&orig_st_space_free_bytes, __ATOMIC_ACQUIRE);
+	return orig_fn != NULL ? orig_fn(self, _cmd) : 0LL;
+}
+
+static NSDictionary *(*orig_fm_fs_attrs)(id, SEL, NSString *, NSError *__autoreleasing *);
+static NSDictionary *
+hook_fm_fs_attrs(id self, SEL _cmd, NSString *path, NSError *__autoreleasing *error)
+{
+	NSDictionary *(*orig_fn)(id, SEL, NSString *, NSError *__autoreleasing *) =
+	    __atomic_load_n(&orig_fm_fs_attrs, __ATOMIC_ACQUIRE);
+	NSDictionary *attrs = orig_fn != NULL ? orig_fn(self, _cmd, path, error) : nil;
+	if (g_is_preferences && attrs != nil && [path isKindOfClass:[NSString class]] &&
+	    ([path isEqualToString:@"/"] || [path isEqualToString:@"/private/preboot"])) {
+		id szObj = attrs[NSFileSystemSize];
+		if ([szObj isKindOfClass:[NSNumber class]]) {
+			unsigned long long sz = [szObj unsignedLongLongValue];
+			if (sz > 0ULL && sz < 20000000000ULL) {
+				unsigned long long fixed = rw_compute_fixed_total_disk_cap();
+				if (fixed > sz) {
+					NSMutableDictionary *mut = [attrs mutableCopy];
+					mut[NSFileSystemSize] = @(fixed);
+					if (__atomic_fetch_add(&g_disk_usage_fix_log_cnt, 1, __ATOMIC_RELAXED) < 8) {
+						rw_log("unixnu_auth[Preferences]: NSFileManager fsSize(%s) %llu -> %llu\n",
+						    path.UTF8String ? path.UTF8String : "?", sz, fixed);
+					}
+					return mut;
+				}
+			}
+		}
+	}
+	return attrs;
+}
+
+static volatile int g_pref_storage_done = 0;
+
+static bool
+rw_method_matches_sig(Class cls, const char *sel_name, char ret_c1, char ret_c2, unsigned int expected_nargs)
+{
+	if (cls == Nil || sel_name == NULL) return false;
+	Method m = class_getInstanceMethod(cls, sel_registerName(sel_name));
+	if (m == NULL) return false;
+	if (method_getNumberOfArguments(m) != expected_nargs) return false;
+	char *rt = method_copyReturnType(m);
+	bool ok = (rt != NULL && (rt[0] == ret_c1 || (ret_c2 != '\0' && rt[0] == ret_c2)));
+	if (rt != NULL) free(rt);
+	return ok;
+}
+
+static void
+install_storage_hooks(void)
+{
+	if (!g_is_preferences) {
+		return;
+	}
+	static bool done_fm = false;
+	static bool done_st_mon = false;
+	static bool done_st_space = false;
+	if (!done_fm && objc_getClass("NSFileManager") != Nil) {
+		done_fm = true;
+		if (rw_hook_method("NSFileManager", "attributesOfFileSystemForPath:error:", false,
+		        (IMP)hook_fm_fs_attrs, (IMP *)&orig_fm_fs_attrs)) {
+			rw_log("unixnu_auth[Preferences]: NSFileManager attributesOfFileSystemForPath hook armed\n");
+		}
+	}
+	Class monCls = objc_getClass("STStorageDiskMonitor");
+	if (!done_st_mon && monCls != Nil) {
+		done_st_mon = true;
+		rw_dump_objc_class_layout_once(monCls, "STStorageDiskMonitor");
+		int hooked = 0;
+		if (rw_method_matches_sig(monCls, "init", '@', '\0', 2u) &&
+		    rw_hook_method("STStorageDiskMonitor", "init", false,
+		        (IMP)hook_st_mon_init, (IMP *)&orig_st_mon_init)) {
+			hooked++;
+		}
+		if (rw_method_matches_sig(monCls, "storageSpace", '@', '\0', 2u) &&
+		    rw_hook_method("STStorageDiskMonitor", "storageSpace", false,
+		        (IMP)hook_st_mon_storage_space, (IMP *)&orig_st_mon_storage_space)) {
+			hooked++;
+		}
+		if (rw_method_matches_sig(monCls, "deviceSize", 'q', 'Q', 2u) &&
+		    rw_hook_method("STStorageDiskMonitor", "deviceSize", false,
+		        (IMP)hook_st_device_size, (IMP *)&orig_st_device_size)) {
+			hooked++;
+		}
+		unsigned int mcnt = 0;
+		Method *mlist = class_copyMethodList(monCls, &mcnt);
+		for (unsigned int i = 0; i < mcnt && mlist != NULL; i++) {
+			SEL sel = method_getName(mlist[i]);
+			const char *sname = sel_getName(sel);
+			if (sname == NULL) continue;
+			if (method_getNumberOfArguments(mlist[i]) != 2u) continue;
+			if (strcasestr(sname, "update") == NULL && strcasestr(sname, "sync") == NULL) continue;
+			char *rt = method_copyReturnType(mlist[i]);
+			bool is_void = (rt != NULL && rt[0] == 'v');
+			if (rt != NULL) free(rt);
+			if (!is_void) continue;
+			int idx = __atomic_load_n(&g_st_mon_void0_cnt, __ATOMIC_ACQUIRE);
+			if (idx < (int)(sizeof(g_st_mon_void0_hooks) / sizeof(g_st_mon_void0_hooks[0]))) {
+				IMP origImp = method_getImplementation(mlist[i]);
+				if (origImp != NULL && origImp != (IMP)hook_st_mon_void0) {
+					g_st_mon_void0_hooks[idx].sel = sel;
+					g_st_mon_void0_hooks[idx].orig = (void (*)(id, SEL))origImp;
+					__atomic_store_n(&g_st_mon_void0_cnt, idx + 1, __ATOMIC_RELEASE);
+					method_setImplementation(mlist[i], (IMP)hook_st_mon_void0);
+					hooked++;
+					rw_log("unixnu_auth[Preferences]: hooked STStorageDiskMonitor -[%s]\n", sname);
+				}
+			}
+		}
+		if (mlist != NULL) free(mlist);
+		rw_log("unixnu_auth[Preferences]: STStorageDiskMonitor hooks armed (%d)\n", hooked);
+		dispatch_async(dispatch_get_main_queue(), ^{
+			static const char *const kSharedSels[] = { "sharedMonitor", "shared", "defaultMonitor" };
+			id shared = nil;
+			for (size_t i = 0; i < sizeof(kSharedSels) / sizeof(kSharedSels[0]); i++) {
+				SEL s = sel_registerName(kSharedSels[i]);
+				if ([(id)monCls respondsToSelector:s]) {
+					shared = ((id (*)(id, SEL))objc_msgSend)((id)monCls, s);
+					if (shared != nil) {
+						rw_log("unixnu_auth[Preferences]: refreshing +[STStorageDiskMonitor %s] (%p)\n",
+						    kSharedSels[i], (__bridge void *)shared);
+						break;
+					}
+				}
+			}
+			if (shared != nil) {
+				rw_fix_storage_monitor_ivars(shared);
+				SEL updSel = sel_registerName("updateDiskSpace");
+				if ([shared respondsToSelector:updSel]) {
+					((void (*)(id, SEL))objc_msgSend)(shared, updSel);
+				}
+			}
+		});
+	}
+	Class spaceCls = objc_getClass("STStorageSpace");
+	if (!done_st_space && spaceCls != Nil) {
+		done_st_space = true;
+		rw_dump_objc_class_layout_once(spaceCls, "STStorageSpace");
+		int hooked = 0;
+		if (rw_method_matches_sig(spaceCls, "totalBytes", 'q', 'Q', 2u) &&
+		    rw_hook_method("STStorageSpace", "totalBytes", false,
+		        (IMP)hook_st_space_total_bytes, (IMP *)&orig_st_space_total_bytes)) {
+			hooked++;
+		}
+		if (rw_method_matches_sig(spaceCls, "usedBytes", 'q', 'Q', 2u) &&
+		    rw_hook_method("STStorageSpace", "usedBytes", false,
+		        (IMP)hook_st_space_used_bytes, (IMP *)&orig_st_space_used_bytes)) {
+			hooked++;
+		}
+		if (rw_method_matches_sig(spaceCls, "availBytes", 'q', 'Q', 2u) &&
+		    rw_hook_method("STStorageSpace", "availBytes", false,
+		        (IMP)hook_st_space_avail_bytes, (IMP *)&orig_st_space_avail_bytes)) {
+			hooked++;
+		}
+		if (rw_method_matches_sig(spaceCls, "freeBytes", 'q', 'Q', 2u) &&
+		    rw_hook_method("STStorageSpace", "freeBytes", false,
+		        (IMP)hook_st_space_free_bytes, (IMP *)&orig_st_space_free_bytes)) {
+			hooked++;
+		}
+		rw_log("unixnu_auth[Preferences]: STStorageSpace hooks armed (%d)\n", hooked);
+	}
+	if (done_st_mon && done_st_space) {
+		__atomic_store_n(&g_pref_storage_done, 1, __ATOMIC_RELEASE);
+	}
+}
+
+static void
+install_payment_sheet_hooks(void)
+{
+	if (g_is_preferences) {
+		install_storage_hooks();
+	}
+	if (g_is_payment_angel) {
+		static bool done_pk_glyph = false;
+		static bool done_tl_alert = false;
+		static bool done_spk_sheet = false;
+		static bool done_psvc = false;
+		if (!done_pk_glyph && objc_getClass("PKGlyphView") != Nil) {
+			done_pk_glyph = true;
+			if (rw_hook_method("PKGlyphView", "setState:animated:completionHandler:", false,
+			        (IMP)hook_pk_glyph_set_state, (IMP *)&orig_pk_glyph_set_state)) {
+				rw_log("unixnu_auth[ServicesPaymentAngel]: PKGlyphView 500ms completion watchdog armed\n");
+			}
+		}
+		Class tlCls = objc_getClass("TLAlert");
+		if (!done_tl_alert && tlCls != Nil) {
+			done_tl_alert = true;
+			Method tlm = class_getInstanceMethod(tlCls, sel_registerName("playWithCompletionHandler:"));
+			if (tlm != NULL && method_getNumberOfArguments(tlm) == 3u &&
+			    rw_method_has_gpr_only_args(tlm, 3u)) {
+				char *rt = method_copyReturnType(tlm);
+				bool is_v = (rt != NULL && rt[0] == 'v');
+				if (rt != NULL) free(rt);
+				if (is_v && rw_hook_method("TLAlert", "playWithCompletionHandler:", false,
+				        (IMP)hook_tl_alert_play_comp, (IMP *)&orig_tl_alert_play_comp)) {
+					rw_log("unixnu_auth[ServicesPaymentAngel]: TLAlert 450ms completion watchdog armed\n");
+				}
+			}
+		}
+		if (!done_spk_sheet && objc_getClass("SPKPaymentSheet") != Nil) {
+			done_spk_sheet = true;
+			(void)rw_hook_method("SPKPaymentSheet", "paymentSheetDidFinish:", false,
+			    (IMP)hook_spk_did_finish, (IMP *)&orig_spk_did_finish);
+		}
+		if (!done_psvc && objc_getClass("PaymentSheetViewController") != Nil) {
+			done_psvc = true;
+			(void)rw_hook_method("PaymentSheetViewController", "dismissViewControllerAnimated:completion:", false,
+			    (IMP)hook_psvc_dismiss, (IMP *)&orig_psvc_dismiss);
+		}
+	}
+	if (g_is_appstored) {
+		static bool done_ams_pst = false;
+		static bool done_spk_appstored = false;
+		static bool done_chk_notify = false;
+		static const char *const kPaySubs[] = {
+			"payment", "sheet", "auth", "finish", "dismiss", "cancel", "complete", "delegate", "angel", "error", "result"
+		};
+		if (!done_chk_notify) {
+			done_chk_notify = true;
+			int notifyTok = 0;
+			uint32_t nrc = notify_register_dispatch(UNIXNU_CHECKMARK_NOTIFY_NAME, &notifyTok,
+			    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(int tok) {
+				(void)tok;
+				id del = nil, sh = nil;
+				rw_spk_get_active_binding(&del, &sh);
+				if (del != nil || sh != nil) {
+					rw_log("unixnu_auth[appstored]: received PKGlyphView checkmark notify -> arming 850ms recovery\n");
+					rw_schedule_appstored_checkmark_recovery(del, sh, "PKGlyphView.notify");
+				}
+			});
+			if (nrc == 0) {
+				rw_log("unixnu_auth[appstored]: checkmark Darwin notify listener armed\n");
+			}
+		}
+		Class amsCls = objc_getClass("AMSPaymentSheetTask");
+		if (!done_ams_pst && amsCls != Nil) {
+			done_ams_pst = true;
+			rw_inspect_and_hook_payment_delegate_class(amsCls);
+		}
+		Class spkCls = objc_getClass("SPKPaymentSheet");
+		if (!done_spk_appstored && spkCls != Nil) {
+			done_spk_appstored = true;
+			rw_dump_objc_methods_matching(spkCls, "SPKPaymentSheet", kPaySubs,
+			    sizeof(kPaySubs) / sizeof(kPaySubs[0]), 40);
+			if (rw_hook_method("SPKPaymentSheet", "setDelegate:", false,
+			        (IMP)hook_spk_set_delegate, (IMP *)&orig_spk_set_delegate)) {
+				rw_log("unixnu_auth[appstored]: hooked SPKPaymentSheet -[setDelegate:]\n");
+			}
+			if (rw_hook_method("SPKPaymentSheet", "dismissWithCompletion:", false,
+			        (IMP)hook_spk_dismiss_completion, (IMP *)&orig_spk_dismiss_completion)) {
+				rw_log("unixnu_auth[appstored]: hooked SPKPaymentSheet -[dismissWithCompletion:]\n");
+			}
+			unsigned int mcnt = 0;
+			Method *mlist = class_copyMethodList(spkCls, &mcnt);
+			bool got_sa3 = false, got_sa4 = false, got_sa5 = false, got_sa6 = false, got_sfin = false;
+			for (unsigned int i = 0; i < mcnt && mlist != NULL; i++) {
+				SEL sel = method_getName(mlist[i]);
+				const char *sname = sel_getName(sel);
+				if (sname == NULL) continue;
+				unsigned int nargs = method_getNumberOfArguments(mlist[i]);
+				if (!rw_method_has_gpr_only_args(mlist[i], nargs)) continue;
+				char *rtype = method_copyReturnType(mlist[i]);
+				bool is_void = (rtype != NULL && rtype[0] == 'v');
+				if (rtype != NULL) free(rtype);
+				if (!is_void) continue;
+				if (strcasestr(sname, "AuthorizePayment") != NULL &&
+				    strcasestr(sname, "Error") == NULL && strcasestr(sname, "Cancel") == NULL) {
+					if (nargs == 3u && !got_sa3 && rw_hook_method("SPKPaymentSheet", sname, false,
+					        (IMP)hook_spk_auth_3, (IMP *)&orig_spk_auth_3)) {
+						got_sa3 = true;
+						rw_log("unixnu_auth[appstored]: hooked SPKPaymentSheet -[%s] (auth3)\n", sname);
+					} else if (nargs == 4u && !got_sa4 && rw_hook_method("SPKPaymentSheet", sname, false,
+					        (IMP)hook_spk_auth_4, (IMP *)&orig_spk_auth_4)) {
+						got_sa4 = true;
+						rw_log("unixnu_auth[appstored]: hooked SPKPaymentSheet -[%s] (auth4)\n", sname);
+					} else if (nargs == 5u && !got_sa5 && rw_hook_method("SPKPaymentSheet", sname, false,
+					        (IMP)hook_spk_auth_5, (IMP *)&orig_spk_auth_5)) {
+						got_sa5 = true;
+						rw_log("unixnu_auth[appstored]: hooked SPKPaymentSheet -[%s] (auth5)\n", sname);
+					} else if (nargs == 6u && !got_sa6 && rw_hook_method("SPKPaymentSheet", sname, false,
+					        (IMP)hook_spk_auth_6, (IMP *)&orig_spk_auth_6)) {
+						got_sa6 = true;
+						rw_log("unixnu_auth[appstored]: hooked SPKPaymentSheet -[%s] (auth6)\n", sname);
+					}
+				} else if (!got_sfin && nargs == 3u &&
+				    (strcasestr(sname, "DidFinish") != NULL || strcasestr(sname, "didFinish") != NULL)) {
+					if (rw_hook_method("SPKPaymentSheet", sname, false,
+					        (IMP)hook_spk_did_finish, (IMP *)&orig_spk_did_finish)) {
+						got_sfin = true;
+						rw_log("unixnu_auth[appstored]: hooked SPKPaymentSheet -[%s] (fin3)\n", sname);
+					}
+				}
+			}
+			if (mlist != NULL) free(mlist);
+			rw_scan_and_hook_xpc_client_classes();
+		}
+	}
+}
+
 static void
 rw_install_all_objc_hooks(void)
 {
@@ -15628,6 +18966,7 @@ rw_install_all_objc_hooks(void)
 	}
 	if (g_is_preferences) {
 		install_anisette_hooks();
+		install_storage_hooks();
 		pthread_mutex_unlock(&g_store_hook_lock);
 		return;
 	}
@@ -15636,6 +18975,8 @@ rw_install_all_objc_hooks(void)
 	install_store_hooks();
 	install_anisette_hooks();
 	install_appstored_download_hooks();
+	install_non_sep_biometrics_hooks();
+	install_payment_sheet_hooks();
 	if (g_is_appstore &&
 	    __atomic_load_n(&g_store_ams_done, __ATOMIC_ACQUIRE) != 0 &&
 	    __atomic_load_n(&g_store_rp_done, __ATOMIC_ACQUIRE) != 0 &&
@@ -15733,6 +19074,9 @@ static_assert(RW_STORE_MH_MAGIC_64 == MH_MAGIC_64 &&
 static bool
 rw_store_hooks_complete_for_proc(void)
 {
+	if (g_is_preferences && __atomic_load_n(&g_pref_storage_done, __ATOMIC_ACQUIRE) == 0) {
+		return false;
+	}
 	return !rw_store_should_register_late_hooks_v23(
 	    g_is_passd, g_is_preferences, g_is_akd, g_is_fp_guard_only, g_is_appstore,
 	    __atomic_load_n(&g_passd_all_done, __ATOMIC_ACQUIRE) != 0,
@@ -15797,6 +19141,16 @@ rw_image_added(const struct mach_header *hdr, intptr_t slide)
 	    rw_store_image_wants_rehook_w22(g_is_passd, g_is_preferences, g_is_fp_guard_only, base)) {
 		act |= RW_STORE_IMG_ACT_REHOOK;
 	}
+	if (g_is_preferences && __atomic_load_n(&g_pref_storage_done, __ATOMIC_ACQUIRE) == 0 &&
+	    (hdr64->filetype == MH_BUNDLE ||
+	     (base != NULL && (strstr(base, "StorageSettings") != NULL || strstr(base, "Settings") != NULL)))) {
+		act |= RW_STORE_IMG_ACT_REHOOK;
+	}
+	if ((g_is_appstored || g_is_payment_angel) && base != NULL &&
+	    (strstr(base, "ServicesPayment") != NULL || strstr(base, "AppleMediaServices") != NULL ||
+	     strstr(base, "PassKit") != NULL || strstr(base, "ToneLibrary") != NULL)) {
+		act |= RW_STORE_IMG_ACT_REHOOK;
+	}
 	if ((act & RW_STORE_IMG_ACT_PROBE_VFX) != 0u) {
 		/* RedwoodMetal.bundle is MH_BUNDLE (no LC_ID_DYLIB); only UI/VFX processes probe it */
 		try_hook_metal_vfx();
@@ -15852,7 +19206,7 @@ static void
 rw_load_storefront(void)
 {
 	char buf[64] = "";
-	int fd = rw_open_retry("/private/var/db/unixnu-auth/storefront.txt", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
+	int fd = rw_open_retry(RW_STOREFRONT_PERSIST_PATH, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
 	if (fd >= 0) {
 		struct stat st;
 		if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
@@ -15868,7 +19222,11 @@ rw_load_storefront(void)
 		close(fd);
 	}
 	NSString *parsed = buf[0] != '\0' ? [NSString stringWithUTF8String:buf] : nil;
-	g_storefront = (parsed != nil && parsed.length > 0) ? parsed : @DEFAULT_STOREFRONT;
+	if (rw_storefront_is_valid(parsed)) {
+		rw_learn_storefront(parsed, false);
+	} else {
+		rw_learn_storefront(@DEFAULT_STOREFRONT, false);
+	}
 }
 
 __attribute__((constructor))
@@ -15887,6 +19245,7 @@ unixnu_apple_auth_store_init(void)
 
 	g_is_appstore = (strcmp(g_proc, "AppStore") == 0);
 	g_is_appstored = (strcmp(g_proc, "appstored") == 0);
+	g_is_payment_angel = (strcmp(g_proc, "ServicesPaymentAngel") == 0);
 	if (g_is_appstored) {
 		rw_store_log_reset_on_boot();
 	}

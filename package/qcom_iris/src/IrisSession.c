@@ -42,7 +42,7 @@ static const struct cap_def dec_caps[] = {
     {QcomIrisCapLevelVp9, 0, 9, 9, HFI_PROP_LEVEL, OUT | MENU, SetU32Enum},
     {QcomIrisCapLevelAv1, 0, 16, 16, HFI_PROP_LEVEL, OUT | MENU, SetU32Enum},
     {QcomIrisCapTier, 0, 1, 1, HFI_PROP_TIER, OUT | MENU, SetU32Enum},
-    {QcomIrisCapTierAv1, 0, 1, 1, HFI_PROP_TIER, OUT | MENU, SetU32Enum},
+    {QcomIrisCapTierAv1, 0, 1, 0, HFI_PROP_TIER, IN, SetU32},
     {QcomIrisCapDrap, 0, 1, 0, HFI_PROP_AV1_DRAP_CONFIG, IN, SetU32},
     {QcomIrisCapFilmGrain, 0, 1, 0, HFI_PROP_AV1_FILM_GRAIN_PRESENT, QcomIrisCapVolatile, SetNone},
     {QcomIrisCapSuperBlock, 0, 1, 0, HFI_PROP_AV1_SUPER_BLOCK_ENABLED, 0, SetNone},
@@ -1169,8 +1169,13 @@ static void settings_change(struct qcom_iris_session *s)
     default: s->caps[QcomIrisCapProfileH264].value = p->profile; s->caps[QcomIrisCapLevelH264].value = p->level; break;
     }
     s->caps[QcomIrisCapPoc].value = p->pic_order_cnt;
-    if (s->codec == QcomIrisCodecAv1) s->caps[QcomIrisCapTierAv1].value = p->tier;
-    else s->caps[QcomIrisCapTier].value = p->tier;
+    if (s->codec == QcomIrisCodecAv1) {
+        s->caps[QcomIrisCapTierAv1].value = p->tier;
+        s->caps[QcomIrisCapFilmGrain].value = p->film_grain;
+        s->caps[QcomIrisCapSuperBlock].value = p->super_block;
+    } else {
+        s->caps[QcomIrisCapTier].value = p->tier;
+    }
     s->caps[QcomIrisCapBitDepth].value = p->bit_depth == BIT_DEPTH_8 ? BIT_DEPTH_8 : BIT_DEPTH_10;
     const bool supported = (p->bit_depth == BIT_DEPTH_8 || p->bit_depth == BIT_DEPTH_10) && (p->coded_frames & HFI_BITMASK_FRAME_MBS_ONLY_FLAG);
     s->fw_min_count = p->fw_min_count;
@@ -1204,6 +1209,9 @@ static void init_src_change_param(struct qcom_iris_session *s)
     default: p->profile = cap_value(s, QcomIrisCapProfileH264); p->level = cap_value(s, QcomIrisCapLevelH264); break;
     }
     p->pic_order_cnt = cap_value(s, QcomIrisCapPoc);
+    p->tier = cap_value(s, s->codec == QcomIrisCodecAv1 ? QcomIrisCapTierAv1 : QcomIrisCapTier);
+    p->film_grain = cap_value(s, QcomIrisCapFilmGrain);
+    p->super_block = cap_value(s, QcomIrisCapSuperBlock);
     p->bit_depth = cap_value(s, QcomIrisCapBitDepth);
     p->coded_frames = HFI_BITMASK_FRAME_MBS_ONLY_FLAG;
 }
@@ -1225,8 +1233,8 @@ static void handle_property(struct qcom_iris_session *s, const struct qcom_iris_
     case HFI_PROP_PROFILE: c->profile = v; break;
     case HFI_PROP_LEVEL: c->level = v; break;
     case HFI_PROP_TIER: c->tier = v; break;
-    case HFI_PROP_AV1_FILM_GRAIN_PRESENT: s->caps[QcomIrisCapFilmGrain].value = v; break;
-    case HFI_PROP_AV1_SUPER_BLOCK_ENABLED: s->caps[QcomIrisCapSuperBlock].value = v; break;
+    case HFI_PROP_AV1_FILM_GRAIN_PRESENT: c->film_grain = v; break;
+    case HFI_PROP_AV1_SUPER_BLOCK_ENABLED: c->super_block = v; break;
     case HFI_PROP_PICTURE_TYPE: s->frame_info.picture_type = v; break;
     case HFI_PROP_NO_OUTPUT: s->frame_info.no_output = true; break;
     default: break;

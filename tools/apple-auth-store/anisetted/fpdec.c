@@ -4355,8 +4355,10 @@ process_bundle(const char *bundle_path, const rw_fpdec_cred_t *creds, size_t cre
 		}
 
 		rw_fpdec_sinf_t sinf_meta;
+		memset(&sinf_meta, 0, sizeof(sinf_meta));
 		char sel_str[24] = "unknown";
-		if (rw_fpdec_parse_sinf(sinf_buf, sinf_len, &sinf_meta) == RW_FPDEC_OK) {
+		bool sinf_parsed = (rw_fpdec_parse_sinf(sinf_buf, sinf_len, &sinf_meta) == RW_FPDEC_OK);
+		if (sinf_parsed) {
 			snprintf(sel_str, sizeof(sel_str), "%08x:%08x", sinf_meta.user_id, sinf_meta.key_id);
 		}
 
@@ -4383,6 +4385,11 @@ process_bundle(const char *bundle_path, const rw_fpdec_cred_t *creds, size_t cre
 			any_decrypted_in_bundle = true;
 		} else if (unmatched) {
 			stats->binaries_unmatched++;
+			if (sinf_parsed) {
+				stats->last_unmatched_user = sinf_meta.user_id;
+				stats->last_unmatched_key = sinf_meta.key_id;
+				stats->last_unmatched_priv_len = (uint32_t)sinf_meta.priv_len;
+			}
 			if (worst_err == RW_FPDEC_OK) worst_err = RW_FPDEC_ERR_KEY_MISMATCH;
 		} else {
 			stats->errors++;

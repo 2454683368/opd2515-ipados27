@@ -21,7 +21,7 @@ on:
       core_ref:
         description: "GuangYiDing/UniXNU commit SHA (opd2515 branch)"
         type: string
-        default: "29bda127675797754559704bbfac1e1219ca5abe"
+        default: "0fa722002fcb040bffda0ca516e6ceb0a513e1fe"
       runner:
         description: "GitHub Actions macOS runner image (macos-26 / Xcode 26.6 required for 24A446 XnuPrelink)"
         type: choice

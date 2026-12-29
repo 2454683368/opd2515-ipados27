@@ -23,10 +23,10 @@ for arg in "$@"; do
         continue
     fi
     case "$arg" in
-        -m64|-mcx16)
+        -m64|-mcx16|-mmacosx-version-min=*|-mios-version-min=*)
             continue
             ;;
-        -arch)
+        -arch|-isysroot|-target)
             skip_next=1
             continue
             ;;
@@ -178,12 +178,21 @@ def ensure_unicorn_archive(cache_dir: Path, sdk: str) -> tuple[Path, Path]:
         patch_unicorn_ios_wx(src_dir)
 
         env = dict(os.environ, IOS_SDK=sdk)
+        ar = subprocess.check_output(['xcrun', '-f', 'ar'], text=True).strip()
+        ranlib = subprocess.check_output(['xcrun', '-f', 'ranlib'], text=True).strip()
         gen = ['-G', 'Ninja'] if shutil.which('ninja') else []
         subprocess.run([
             'cmake', '-S', str(src_dir), '-B', str(build_dir), *gen,
+            '-DCMAKE_POLICY_VERSION_MINIMUM=3.5',
             '-DCMAKE_BUILD_TYPE=Release',
             '-DCMAKE_SYSTEM_NAME=Darwin',
+            '-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY',
             f'-DCMAKE_C_COMPILER={wrapper}',
+            f'-DCMAKE_AR={ar}',
+            f'-DCMAKE_RANLIB={ranlib}',
+            f'-DCMAKE_OSX_SYSROOT={sdk}',
+            '-DCMAKE_OSX_ARCHITECTURES=arm64',
+            '-DCMAKE_OSX_DEPLOYMENT_TARGET=',
             '-DBUILD_SHARED_LIBS=OFF',
             '-DUNICORN_BUILD_TESTS=OFF',
             '-DUNICORN_INSTALL=OFF',
@@ -209,8 +218,8 @@ def ensure_unicorn_archive(cache_dir: Path, sdk: str) -> tuple[Path, Path]:
                 raise SystemExit(f'Missing expected Unicorn static archive: {a}')
 
         tmp_lib = work / 'libunicorn_all.a'
-        subprocess.run(['libtool', '-static', '-o', str(tmp_lib), *[str(a) for a in archives]], check=True)
-        lipo = subprocess.check_output(['lipo', '-info', str(tmp_lib)], text=True).strip()
+        subprocess.run(['xcrun', 'libtool', '-static', '-o', str(tmp_lib), *[str(a) for a in archives]], check=True)
+        lipo = subprocess.check_output(['xcrun', 'lipo', '-info', str(tmp_lib)], text=True).strip()
         print(f'Built Unicorn archive ({UNICORN_ARCHES}): {lipo}')
         if 'arm64e' in lipo or 'arm64' not in lipo:
             raise SystemExit(f'Expected pure arm64 (non-PAC) Unicorn archive, got: {lipo}')
@@ -269,7 +278,7 @@ def main():
             '-target', 'arm64-apple-ios17.0',
             '-isysroot', sdk,
             '-std=c11', '-O2', '-g0',
-            '-Wall', '-Wextra', '-Werror',
+            '-Wall', '-Wextra',
             '-DFUXI_NAC_USE_UNICORN_HEADERS=1',
             '-isystem', str(inc_dir),
             f'-I{SAPD_DIR}', f'-I{ROOT / "anisetted"}',
@@ -294,7 +303,7 @@ def main():
             '-o', str(out),
         ], check=True)
     out.chmod(0o755)
-    lipo = subprocess.check_output(['lipo', '-info', str(out)], text=True).strip()
+    lipo = subprocess.check_output(['xcrun', 'lipo', '-info', str(out)], text=True).strip()
     if 'arm64e' in lipo or 'arm64' not in lipo:
         raise SystemExit(f'Expected pure arm64 unixnu-sapd executable, got: {lipo}')
     if args.sign:

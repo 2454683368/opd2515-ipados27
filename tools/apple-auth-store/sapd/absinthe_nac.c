@@ -230,7 +230,8 @@ static void nac_fill_random(fuxi_nac_engine_t *eng, uint8_t *buf, size_t len) {
 }
 
 void fuxi_nac_identity_default(fuxi_nac_identity_t *id) {
-    /* Genuine Apple OUI (3C:22:FB) + MacBookPro13,3 aligned with fuxi-anisetted (Mac OS X 26.6 / 25F84).
+    /* Genuine Apple OUI (3C:22:FB) + MacBookPro16,1 (Late 2019 16" Intel MBP, officially supported
+     * on macOS 26 Tahoe / 25F84) aligned with unixnu-anisetted.
      * OS X 10.9 AOSKit NACInit requires all 5 IOPower SMC keys to be present (omitting them returns -44006). */
     static const uint8_t kMac[6]  = {0x3C, 0x22, 0xFB, 0x4A, 0x81, 0x6E};
     static const uint8_t kRom[6]  = {0x3C, 0x22, 0xFB, 0x4A, 0x81, 0x6E};
@@ -260,11 +261,11 @@ void fuxi_nac_identity_default(fuxi_nac_identity_t *id) {
     };
     if (!id) return;
     memset(id, 0, sizeof(*id));
-    snprintf(id->serial_number, sizeof(id->serial_number), "%s", "C02SM0A0GTFM");
-    snprintf(id->mlb, sizeof(id->mlb), "%s", "C02646302QXGTFM1H");
+    snprintf(id->serial_number, sizeof(id->serial_number), "%s", "C02ZM0A0MD6N");
+    snprintf(id->mlb, sizeof(id->mlb), "%s", "C02948302QXN9PR1H");
     snprintf(id->platform_uuid, sizeof(id->platform_uuid), "%s", "D4A8C31E-6F2B-4E91-9A7C-5B8E2D1F4C63");
-    snprintf(id->board_id, sizeof(id->board_id), "%s", "Mac-A5C67F76ED83108C");
-    snprintf(id->product_name, sizeof(id->product_name), "%s", "MacBookPro13,3");
+    snprintf(id->board_id, sizeof(id->board_id), "%s", "Mac-E1008331FDC96864");
+    snprintf(id->product_name, sizeof(id->product_name), "%s", "MacBookPro16,1");
     snprintf(id->os_version, sizeof(id->os_version), "%s", "25F84");
     snprintf(id->os_release, sizeof(id->os_release), "%s", "25.6.0");
     id->os_revision = 199506U;

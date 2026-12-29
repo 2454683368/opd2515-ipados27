@@ -19,6 +19,7 @@
 //       GET  /health                                              -> daemon & profile status
 
 #import <Foundation/Foundation.h>
+#include <CommonCrypto/CommonDigest.h>
 #include <Security/Security.h>
 #include <apple_auth/core.hpp>
 #include <apple_auth/store_core.hpp>
@@ -47,6 +48,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
@@ -63,7 +65,8 @@
 #define FUXI_ANI_DEFAULT_STATE_DIR "/private/var/db/unixnu-auth/adi"
 #define FUXI_ANI_PROFILE_NAME      "adi.pb"
 #define FUXI_ANI_STORE_PROF_NAME   "adi.pb"
-#define FUXI_ANI_PROV_CLIENT_INFO  "<MacBookPro13,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+#define FUXI_ANI_PROV_CLIENT_INFO  "<MacBookPro16,1> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+#define FUXI_ANI_IDENTITY_VER      2
 #define FUXI_ANI_PROV_USER_AGENT   "akd/1.0 CFNetwork/811.5.4 Darwin/16.7.0"
 #define FUXI_ANI_PROV_APP_NAME     "Setup"
 #define FUXI_ANI_STORE_USER_AGENT  "Configurator/2.17 (Macintosh; OS X 15.2; 24C101) AppleWebKit/0620.1.16.11.6"
@@ -875,7 +878,14 @@ struct AnisetteState {
 
     void ensure_identity_locked(void) {
         if (device_id.empty() || local_user_hash.empty()) {
-            arc4random_buf(hw.data(), hw.size());
+            uint8_t nic_tail[3];
+            arc4random_buf(nic_tail, sizeof(nic_tail));
+            hw[0] = 0x3Cu;
+            hw[1] = 0x22u;
+            hw[2] = 0xFBu;
+            hw[3] = nic_tail[0];
+            hw[4] = nic_tail[1];
+            hw[5] = nic_tail[2];
             uint8_t lu_raw[32];
             arc4random_buf(lu_raw, sizeof(lu_raw));
             local_user_hash = bytes_to_hex(lu_raw, sizeof(lu_raw), true);
@@ -889,8 +899,56 @@ struct AnisetteState {
         }
     }
 
+    std::string derive_nac_serial_locked(void) const {
+        const std::string ov_paths[2] = {
+            "/private/var/db/fuxi-nac-identity.json",
+            state_dir + "/nac_identity.json",
+        };
+        for (const auto &ovp : ov_paths) {
+            std::vector<uint8_t> ob;
+            if (!read_whole_file(ovp, ob, 16384u)) continue;
+            id oobj = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:ob.data() length:ob.size()]
+                                                      options:0
+                                                        error:nil];
+            if ([oobj isKindOfClass:[NSDictionary class]]) {
+                id sn = ((NSDictionary *)oobj)[@"serial_number"];
+                if ([sn isKindOfClass:[NSString class]]) {
+                    const char *cs = [(NSString *)sn UTF8String];
+                    if (cs != NULL && strlen(cs) >= 8u && strlen(cs) < 32u) {
+                        return std::string(cs);
+                    }
+                }
+            }
+        }
+        std::string hw_hex_str = bytes_to_hex(hw.data(), hw.size(), false);
+        std::string seed = hw_hex_str + ":" + device_id;
+        if (seed.size() > 1u && !hw_hex_str.empty() && !device_id.empty()) {
+            uint8_t d[CC_SHA256_DIGEST_LENGTH];
+            CC_SHA256(seed.data(), (CC_LONG)seed.size(), d);
+            static const char kB34[] = "0123456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+            static const char kWk[]  = "123456789CDFGHJKLMNPQRSTVW";
+            char yr_ser = (d[0] & 1u) ? 'C' : 'Z';
+            char wk_ser = kWk[d[1] % 26u];
+            char sbuf[24];
+            snprintf(sbuf, sizeof(sbuf), "C02%c%c%c%c%cMD6N",
+                     yr_ser, wk_ser,
+                     kB34[d[2] % 34u], kB34[d[3] % 34u], kB34[d[4] % 34u]);
+            return std::string(sbuf);
+        }
+        return "C02ZM0A0MD6N";
+    }
+
+    void sync_public_nac_serial_locked(void) const {
+        std::string sn = derive_nac_serial_locked();
+        if (sn.size() < 8u) return;
+        std::string line = sn + "\n";
+        (void)atomic_write_file("/private/var/db/unixnu-auth/nac_serial.txt",
+                                line.data(), line.size(), 0644);
+    }
+
     bool save_meta_locked(void) const {
         NSDictionary *d = @{
+            @"identity_ver": @(FUXI_ANI_IDENTITY_VER),
             @"hw_hex": safe_nsstr(bytes_to_hex(hw.data(), hw.size(), false).c_str(), @""),
             @"device_id": safe_nsstr(device_id.c_str(), @""),
             @"local_user_hash": safe_nsstr(local_user_hash.c_str(), @""),
@@ -899,7 +957,9 @@ struct AnisetteState {
         };
         NSData *json = [NSJSONSerialization dataWithJSONObject:d options:0 error:nil];
         if (!json.length) return false;
-        return atomic_write_file(meta_path(), json.bytes, json.length, 0600);
+        bool ok = atomic_write_file(meta_path(), json.bytes, json.length, 0600);
+        sync_public_nac_serial_locked();
+        return ok;
     }
 
     void load_from_disk_locked(void) {
@@ -915,9 +975,31 @@ struct AnisetteState {
         NSString *lu = d[@"local_user_hash"];
         NSString *sg = d[@"store_guid"];
         NSString *ri = d[@"rinfo"];
+        id verObj = d[@"identity_ver"];
+        int idVer = [verObj respondsToSelector:@selector(intValue)] ? [verObj intValue] : 1;
         if (![hwHex isKindOfClass:[NSString class]] ||
             ![devId isKindOfClass:[NSString class]] ||
             ![lu isKindOfClass:[NSString class]]) {
+            return;
+        }
+        if ([sg isKindOfClass:[NSString class]] && sg.length > 0) {
+            store_guid = sg.UTF8String;
+        }
+        if (idVer < FUXI_ANI_IDENTITY_VER) {
+            /* One-time migration from v1 (dropped MacBookPro13,3 + random non-OUI MAC) to
+             * v2 (Tahoe-supported MacBookPro16,1 + unified Apple OUI 3C:22:FB MAC).
+             * Preserve store_guid + Store AMD/MD profiles where possible, rotate GSA device_id + hw. */
+            device_id.clear();
+            local_user_hash.clear();
+            profile.reset();
+            store_profile.reset();
+            (void)unlink(prof_path().c_str());
+            (void)unlink(store_prof_path().c_str());
+            ensure_dir_tree(state_dir);
+            ensure_identity_locked();
+            (void)save_meta_locked();
+            os_log_error(g_log, "unixnu-anisetted: migrated identity v%d -> v%d (MacBookPro16,1, dev=%{public}.8s)",
+                         idVer, FUXI_ANI_IDENTITY_VER, device_id.c_str());
             return;
         }
         apple_auth::HardwareId parsed_hw{};
@@ -925,12 +1007,10 @@ struct AnisetteState {
         hw = parsed_hw;
         device_id = devId.UTF8String;
         local_user_hash = lu.UTF8String;
-        if ([sg isKindOfClass:[NSString class]] && sg.length > 0) {
-            store_guid = sg.UTF8String;
-        }
         if ([ri isKindOfClass:[NSString class]] && ri.length > 0) {
             routing_info = ri.UTF8String;
         }
+        sync_public_nac_serial_locked();
 
         std::vector<uint8_t> pb;
         if (read_whole_file(prof_path(), pb, 65536u)) {
@@ -972,13 +1052,14 @@ struct AnisetteState {
                 os_log_error(g_log, "unixnu-anisetted: served GSA OTP #%llu (mdLen=%zu mdmLen=%zu rinfo=%{public}s)",
                              (unsigned long long)gsa_hits, otp.size(), mid.size(), routing_info.c_str());
             }
+            std::string nac_srl = derive_nac_serial_locked();
             NSDictionary *d = @{
                 @"ok": @YES,
                 @"X-Apple-I-MD": safe_nsstr(otp.c_str(), @""),
                 @"X-Apple-I-MD-M": safe_nsstr(mid.c_str(), @""),
                 @"X-Apple-I-MD-RINFO": safe_nsstr(routing_info.c_str(), @FUXI_ANI_DEFAULT_RINFO),
                 @"X-Apple-I-MD-LU": safe_nsstr(local_user_hash.c_str(), @""),
-                @"X-Apple-I-SRL-NO": @"0",
+                @"X-Apple-I-SRL-NO": safe_nsstr(nac_srl.c_str(), @"C02ZM0A0MD6N"),
                 @"X-Apple-I-Client-Time": safe_nsstr(now.c_str(), @""),
                 @"X-Apple-I-TimeZone": @"UTC",
                 @"X-Apple-Locale": @"en_US",
@@ -2702,10 +2783,46 @@ handle_client(int cfd)
                 int afd = open("/private/var/containers/Bundle/Application/.fpdec_armed", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
                 if (afd >= 0) close(afd);
             }
-            char jbuf[256];
+            struct {
+                uint32_t magic;
+                uint32_t version;
+                uint32_t reg_count;
+                uint32_t max_entries;
+                uint64_t total_pages;
+                uint64_t total_rec_bytes;
+                uint64_t hit_attach;
+                uint64_t miss_attach;
+                uint64_t pages_decrypted;
+                uint64_t decrypt_errors;
+                uint64_t idempotent_hits;
+                uint64_t unreg_count;
+            } kst;
+            memset(&kst, 0, sizeof(kst));
+            bool kfp_ok = false;
+            int kfp_errno = 0;
+            int kfd = open(RW_FPDEC_DEFAULT_KERNEL_DEV, O_RDONLY | O_CLOEXEC);
+            if (kfd >= 0) {
+                if (ioctl(kfd, _IOR('F', 4, kst), &kst) == 0 && kst.magic == 0x554E4650u) {
+                    kfp_ok = true;
+                } else {
+                    kfp_errno = errno;
+                }
+                close(kfd);
+            } else {
+                kfp_errno = errno;
+            }
+            char jbuf[512];
             snprintf(jbuf, sizeof(jbuf),
-                     "{\"ok\":true,\"armed\":%s,\"creds\":%zu,\"cred_dir\":\"%s\"}",
-                     armed ? "true" : "false", creds, RW_FPDEC_DEFAULT_CRED_DIR);
+                     "{\"ok\":true,\"armed\":%s,\"creds\":%zu,\"cred_dir\":\"%s\","
+                     "\"kernel_fp\":%s,\"kfp_errno\":%d,\"kfp_reg\":%u,\"kfp_pages\":%llu,"
+                     "\"kfp_hit\":%llu,\"kfp_miss\":%llu,\"kfp_dec\":%llu,\"kfp_err\":%llu}",
+                     armed ? "true" : "false", creds, RW_FPDEC_DEFAULT_CRED_DIR,
+                     kfp_ok ? "true" : "false", kfp_errno, kst.reg_count,
+                     (unsigned long long)kst.total_pages,
+                     (unsigned long long)kst.hit_attach,
+                     (unsigned long long)kst.miss_attach,
+                     (unsigned long long)kst.pages_decrypted,
+                     (unsigned long long)kst.decrypt_errors);
             send_http_json(cfd, 200, "OK", std::string(jbuf));
             close(cfd);
             return;
@@ -2748,16 +2865,18 @@ handle_client(int cfd)
             memset(&st, 0, sizeof(st));
             (void)s_fpdec_mu;
             rw_fpdec_err_t derr = g_fpdec_watcher.decrypt_bundle_sync(bundle_path.c_str(), &st);
-            os_log_error(g_log, "unixnu-anisetted: fpdec bundle=%{public}s err=%{public}s dec=%u clear=%u unm=%u pages=%llu",
+            os_log_error(g_log, "unixnu-anisetted: fpdec bundle=%{public}s err=%{public}s dec=%u clear=%u unm=%u pages=%llu unm_sel=%08x:%08x priv=%u",
                          bundle_path.c_str(), rw_fpdec_err_str(derr),
                          st.binaries_decrypted, st.binaries_already_clear, st.binaries_unmatched,
-                         (unsigned long long)st.pages_decrypted);
-            char jbuf[384];
+                         (unsigned long long)st.pages_decrypted,
+                         st.last_unmatched_user, st.last_unmatched_key, st.last_unmatched_priv_len);
+            char jbuf[512];
             snprintf(jbuf, sizeof(jbuf),
-                     "{\"ok\":%s,\"status\":\"%s\",\"decrypted\":%u,\"clear\":%u,\"unmatched\":%u,\"pages\":%llu,\"errors\":%u}",
+                     "{\"ok\":%s,\"status\":\"%s\",\"decrypted\":%u,\"clear\":%u,\"unmatched\":%u,\"pages\":%llu,\"errors\":%u,\"unmatched_sel\":\"%08x:%08x\",\"unmatched_priv\":%u}",
                      (derr == RW_FPDEC_OK) ? "true" : "false", rw_fpdec_err_str(derr),
                      st.binaries_decrypted, st.binaries_already_clear, st.binaries_unmatched,
-                     (unsigned long long)st.pages_decrypted, st.errors);
+                     (unsigned long long)st.pages_decrypted, st.errors,
+                     st.last_unmatched_user, st.last_unmatched_key, st.last_unmatched_priv_len);
             send_http_json(cfd, (derr == RW_FPDEC_OK) ? 200 : 500,
                            (derr == RW_FPDEC_OK) ? "OK" : "Internal Server Error", std::string(jbuf));
             close(cfd);
@@ -2771,12 +2890,14 @@ handle_client(int cfd)
             memset(&st, 0, sizeof(st));
             (void)s_scan_mu;
             rw_fpdec_err_t derr = g_fpdec_watcher.scan_installed_sync(&st);
-            char jbuf[384];
+            char jbuf[512];
             snprintf(jbuf, sizeof(jbuf),
-                     "{\"ok\":%s,\"bundles\":%u,\"decrypted_bundles\":%u,\"binaries_decrypted\":%u,\"pages\":%llu,\"errors\":%u}",
+                     "{\"ok\":%s,\"bundles\":%u,\"decrypted_bundles\":%u,\"binaries_decrypted\":%u,\"unmatched\":%u,\"pages\":%llu,\"errors\":%u,\"unmatched_sel\":\"%08x:%08x\",\"unmatched_priv\":%u}",
                      (derr == RW_FPDEC_OK) ? "true" : "false",
                      st.bundles_scanned, st.bundles_decrypted, st.binaries_decrypted,
-                     (unsigned long long)st.pages_decrypted, st.errors);
+                     st.binaries_unmatched,
+                     (unsigned long long)st.pages_decrypted, st.errors,
+                     st.last_unmatched_user, st.last_unmatched_key, st.last_unmatched_priv_len);
             send_http_json(cfd, 200, "OK", std::string(jbuf));
             close(cfd);
             return;
@@ -3438,12 +3559,14 @@ fuxi_enroll_handle_client(int cfd)
             os_log_error(g_log, "unixnu-anisetted: fpdec scan err=%{public}s bundles=%u dec_b=%u dec_bin=%u pages=%llu errs=%u",
                          rw_fpdec_err_str(derr), st.bundles_scanned, st.bundles_decrypted,
                          st.binaries_decrypted, (unsigned long long)st.pages_decrypted, st.errors);
-            char jbuf[384];
+            char jbuf[512];
             snprintf(jbuf, sizeof(jbuf),
-                     "{\"ok\":%s,\"bundles\":%u,\"decrypted_bundles\":%u,\"binaries_decrypted\":%u,\"pages\":%llu,\"errors\":%u}",
+                     "{\"ok\":%s,\"bundles\":%u,\"decrypted_bundles\":%u,\"binaries_decrypted\":%u,\"unmatched\":%u,\"pages\":%llu,\"errors\":%u,\"unmatched_sel\":\"%08x:%08x\",\"unmatched_priv\":%u}",
                      (derr == RW_FPDEC_OK) ? "true" : "false",
                      st.bundles_scanned, st.bundles_decrypted, st.binaries_decrypted,
-                     (unsigned long long)st.pages_decrypted, st.errors);
+                     st.binaries_unmatched,
+                     (unsigned long long)st.pages_decrypted, st.errors,
+                     st.last_unmatched_user, st.last_unmatched_key, st.last_unmatched_priv_len);
             send_http_json(cfd, 200, "OK", std::string(jbuf));
             close(cfd);
             return;
@@ -3487,6 +3610,25 @@ fuxi_enroll_server_thread(void *arg)
     return NULL;
 }
 
+extern "C" int memorystatus_control(uint32_t command, int32_t pid, uint32_t flags, void *buffer, size_t buffersize);
+
+static void
+fuxi_raise_jetsam_limit(void)
+{
+    struct {
+        int32_t memlimit_active;
+        uint32_t memlimit_active_attr;
+        int32_t memlimit_inactive;
+        uint32_t memlimit_inactive_attr;
+    } props = { 512, 0u, 256, 0u };
+    int rc7 = memorystatus_control(7u /* MEMORYSTATUS_CMD_SET_MEMLIMIT_PROPERTIES */,
+                                   (int32_t)getpid(), 0u, &props, sizeof(props));
+    int rc6 = memorystatus_control(6u /* MEMORYSTATUS_CMD_SET_JETSAM_TASK_LIMIT */,
+                                   (int32_t)getpid(), 512u, NULL, 0u);
+    os_log_error(g_log, "unixnu-anisetted: raised jetsam limit to 512MB (props_rc=%d task_rc=%d errno=%d)",
+                 rc7, rc6, errno);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -3500,6 +3642,7 @@ main(int argc, char **argv)
     (void)sigaction(SIGINT, &sa_term, NULL);
 
     g_log = os_log_create("org.unixnu.anisetted", "daemon");
+    fuxi_raise_jetsam_limit();
 
     uint16_t port = FUXI_ANI_DEFAULT_PORT;
     for (int i = 1; i < argc; i++) {

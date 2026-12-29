@@ -16,7 +16,7 @@ targets:         [ arm64-ios, arm64e-ios ]
 install-name:    '/usr/lib/libMobileGestalt.dylib'
 exports:
   - targets:         [ arm64-ios, arm64e-ios ]
-    symbols:         [ _MGCopyAnswer, _MGGetBoolAnswer, _MGGetSInt32Answer, _MGGetSInt64Answer ]
+    symbols:         [ _MGCopyAnswer, _MGCopyAnswerWithError, _MGCopyMultipleAnswers, _MGGetBoolAnswer, _MGGetSInt32Answer, _MGGetSInt64Answer ]
 ...
 """
 
@@ -102,6 +102,7 @@ def main() -> None:
         str(src), *(str(p) for p in extra_tbds),
         '-framework', 'Foundation',
         '-framework', 'Security',
+        '-framework', 'AudioToolbox',
         '-o', str(dylib),
     ], check=True)
     dylib.chmod(0o755)
