@@ -97,6 +97,25 @@ jobs:
             git -C kits/XnuPrelink apply --check "$GITHUB_WORKSPACE/device/patches/xnuprelink/$(basename "$p")"
             git -C kits/XnuPrelink apply "$GITHUB_WORKSPACE/device/patches/xnuprelink/$(basename "$p")"
           done
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm")
+          text = p.read_text(encoding="utf-8")
+          if "kIOReturnCannotLock" in text and "#ifndef kIOReturnCannotLock" not in text:
+              anchor = "#import <IOSurface/IOSurfaceRef.h>\n"
+              assert anchor in text, f"Missing anchor in {p}"
+              shim = (
+                  anchor
+                  + "#ifndef kIOReturnSuccess\n"
+                  + "#define kIOReturnSuccess KERN_SUCCESS\n"
+                  + "#endif\n"
+                  + "#ifndef kIOReturnCannotLock\n"
+                  + "#define kIOReturnCannotLock ((kern_return_t)0xe00002cc)\n"
+                  + "#endif\n"
+              )
+              p.write_text(text.replace(anchor, shim, 1), encoding="utf-8")
+              print("Patched iOS kIOReturnSuccess/kIOReturnCannotLock shim in", p)
+          PY
 
       - uses: actions/setup-python@v5
         with:
