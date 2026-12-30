@@ -23,6 +23,7 @@ extern "C" void opd2515_spu_client_static_init(void) __asm__("__GLOBAL__sub_I_Op
 extern "C" IOService *native_hid_input_allocate(void);
 extern "C" IOService *native_hid_touch_allocate(void);
 extern "C" IOService *native_hid_sensor_kind_allocate(unsigned kind);
+extern "C" IOService *native_hid_motion_allocate(unsigned kind);
 extern "C" IOService *native_hid_power_key_allocate(void);
 extern "C" void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 extern "C" {
@@ -361,17 +362,51 @@ void native_hid_input_probe(void) {
                         if(kernel_thread_start(digitizerPairGuard,device,&guard)==KERN_SUCCESS)thread_deallocate(guard);
                     }
                     if(started) {
-                        addSensorPersonalities();
                         publishSensorDtNode("accel",3u);
                         publishSensorDtNode("gyro",9u);
-                        for(unsigned kind=1u;kind<=3u;++kind) {
-                            IOService *sensor=native_hid_sensor_kind_allocate(kind);
-                            bool ok=sensor && sensor->metaCast("IOHIDDevice") && sensor->init() && sensor->attach(resource) && sensor->start(resource);
-                            if(ok)++sensorsStarted;
-                            else if(sensor){sensor->detach(resource);OSSafeReleaseNULL(sensor);}
+                        unsigned hid2=0u;
+                        PE_parse_boot_argn("sns-hid2",&hid2,sizeof(hid2));
+                        bool motionSplitOk=false;
+                        if(hid2==1u || hid2==2u) {
+                            unsigned up=0u;
+                            IOService *startedMotion[4]={};
+                            for(unsigned kind=1u;kind<=3u;++kind) {
+                                IOService *motion=native_hid_motion_allocate(kind);
+                                bool motionAttached=false;
+                                if(motion && motion->metaCast("IOHIDDevice") && motion->init() && (motionAttached=motion->attach(resource)) && motion->start(resource)) {
+                                    startedMotion[kind]=motion;
+                                    up|=1u<<(kind-1u);
+                                    continue;
+                                }
+                                if(motionAttached)motion->detach(resource);
+                                OSSafeReleaseNULL(motion);
+                            }
+                            motionSplitOk=(up==7u);
+                            sm8845_usbcon_printf("[sns] motion-hid2=%u devices=0x%x/7\r\n",hid2,up);
+                            if(!motionSplitOk) {
+                                for(unsigned kind=3u;kind>0u;--kind) {
+                                    IOService *motion=startedMotion[kind];
+                                    if(!motion)continue;
+                                    motion->stop(resource);
+                                    motion->detach(resource);
+                                    motion->release();
+                                }
+                                sm8845_usbcon_printf("[sns] incomplete split, falling back to legacy HID\r\n");
+                            } else {
+                                sensorsStarted=3u;
+                            }
                         }
-                        sm8845_usbcon_printf("[hid] devices started: main=1 pwrKey=%d touchSplit=%u touch=%d sensors=%u/3\r\n",
-                            powerKeyStarted?1:0,split,touchStarted?1:0,sensorsStarted);
+                        if(!motionSplitOk) {
+                            addSensorPersonalities();
+                            for(unsigned kind=1u;kind<=3u;++kind) {
+                                IOService *sensor=native_hid_sensor_kind_allocate(kind);
+                                bool ok=sensor && sensor->metaCast("IOHIDDevice") && sensor->init() && sensor->attach(resource) && sensor->start(resource);
+                                if(ok)++sensorsStarted;
+                                else if(sensor){sensor->detach(resource);OSSafeReleaseNULL(sensor);}
+                            }
+                        }
+                        sm8845_usbcon_printf("[hid] devices started: main=1 pwrKey=%d touchSplit=%u touch=%d sensors=%u/3 hid2=%u\r\n",
+                            powerKeyStarted?1:0,split,touchStarted?1:0,sensorsStarted,motionSplitOk?hid2:0u);
                     }
                     // The offline devices live for this bounded boot. Its
                     // service attachment and timer remain genuine live objects.

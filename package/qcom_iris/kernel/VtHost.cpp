@@ -63,6 +63,7 @@ using namespace vtwire;
 extern "C" {
 
 int proc_selfpid(void);
+void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 ipc_space_t get_task_ipcspace(task_t task);
 vm_map_t get_task_map(task_t task);
 // osfmk/vm/vm_map_internal.h, where the addresses are vm_map_offset_ut and vm_map_size_ut: a struct of the one value.
@@ -341,6 +342,11 @@ bool lookupSurface(IOUserClient *client, uint32_t id, SurfaceView &view, IOUserC
         if (!good) failed(40, int32_t(view.planes));
     } else {
         failed(41, status);
+        static uint32_t sLookup41Logs = 0;
+        if (__atomic_fetch_add(&sLookup41Logs, 1u, __ATOMIC_RELAXED) < 8u) {
+            sm8845_usbcon_printf("[vt-diag] lookup41 id=%u holder=%d st=0x%x planes=%u fmt=0x%x size=%llu\r\n",
+                id, holder ? 1 : 0, (unsigned)status, view.planes, view.format, (unsigned long long)view.size);
+        }
     }
     trace("lookup %u: %#x planes %u base %#llx size %#llx", id, status, view.planes, view.base, view.size);
     IOFree(result, LockResultBytes);
@@ -4023,6 +4029,13 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
     default:
         vt_host_unknown = vt_host_unknown + 1;
         vt_host_last_unknown = h.type;
+        {
+            static uint32_t sUnkLogs = 0;
+            if (__atomic_fetch_add(&sUnkLogs, 1u, __ATOMIC_RELAXED) < 8u) {
+                sm8845_usbcon_printf("[vt-diag] unk type=0x%08x flags=0x%x size=%u pid=%d\r\n",
+                    h.type, h.flags, n, c->pid);
+            }
+        }
         if (h.flags & FlagRequest) replyStatus(c, h, -12900);
         break;
     }

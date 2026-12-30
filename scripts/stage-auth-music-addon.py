@@ -12,6 +12,11 @@ import sys
 import tempfile
 
 CACHE = "xpc/launchd.plist"
+REQUIRED_JOBS = (
+    "org.unixnu.anisetted",
+    "org.unixnu.sapd",
+    "org.unixnu.corefp-helper",
+)
 ENVIRONMENT = {
     "com.apple.iconservices.iconservicesagent": {
         "FORCE_SOFTWARE_RENDERER": "1",
@@ -55,6 +60,7 @@ def run(script, *args):
 def build(tools, work, stage, runtime):
     auth = tools / "apple-auth-store"
     compat, music, helper = work / "compat", work / "music", work / "helper"
+    icon = work / "icon-sw-ci"
     daemon = work / "anisetted/unixnu-anisetted"
     daemon.parent.mkdir()
     sapd = work / "sapd/unixnu-sapd"
@@ -75,11 +81,13 @@ def build(tools, work, stage, runtime):
     run(tools / "music-bridge/build.py", music, "ios27", *flags)
     # The helper's foreign ELF loader explicitly requires the plain arm64 slice.
     run(tools / "corefp-helper/build.py", helper, "ios27", *flags)
+    run(tools / "icon-sw-ci/build.py", icon, *flags)
 
     hashes = {}
     for directory, binary in [
         ("lib", compat / "lib/libunixnu_apple_auth_store.dylib"),
         ("lib", music / "lib/libunixnu_music_bridge.dylib"),
+        ("lib", icon / "lib/libunixnu_icon_sw_ci.dylib"),
         ("libexec", daemon),
         ("libexec", sapd),
         ("libexec", helper / "bin/unixnu-corefp-helper"),
@@ -127,6 +135,15 @@ def launchd(args, work, stage, scripts, runtime):
     cache = stage / CACHE
     report = runtime.merge_launchd_cache(source, jobs, cache, job_environment=ENVIRONMENT)
     report.update(runtime.sign_launchd_cache(cache))
+    merged = plistlib.loads(cache.read_bytes())
+    labels = {
+        job.get("Label")
+        for job in merged.get("LaunchDaemons", {}).values()
+        if isinstance(job, dict)
+    }
+    missing = [label for label in REQUIRED_JOBS if label not in labels]
+    if missing:
+        raise SystemExit(f"merged launchd.plist missing daemons: {missing}")
     return report
 
 

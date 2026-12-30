@@ -10,12 +10,16 @@
 #include "OriginalHidDeviceABI.h"
 #endif
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOCatalogue.h>
+#include <IOKit/IOKitKeys.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
+#include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSIterator.h>
 #include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSSymbol.h>
 #include <pexpert/pexpert.h>
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include <IOKit/IODeviceTreeSupport.h>
@@ -24,6 +28,8 @@
 #if __has_feature(ptrauth_calls)
 #include <ptrauth.h>
 #endif
+#include <kern/clock.h>
+#include "Opd2515MotionHid.h"
 extern "C" void native_hid_input_observed(unsigned,int);
 extern "C" void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 extern "C" void native_hid_live_checkpoint(IOService *);
@@ -35,11 +41,14 @@ extern "C" void native_buttons_set_sink(int (*)(void *, uint32_t), void *) __att
 extern "C" void opd2515_accel32_set_sink(void (*)(void *, int32_t, int32_t, int32_t), void *);
 extern "C" void opd2515_gyro32_set_sink(void (*)(void *, int32_t, int32_t, int32_t), void *);
 extern "C" void opd2515_orient_set_sink(void (*)(void *, int32_t), void *);
+extern "C" int native_motion_set_sink(unsigned, void (*)(void *, int16_t, int16_t, int16_t, int32_t), void *) __attribute__((weak_import));
 extern "C" IOReturn opd2515_spu_client_open(IOService *provider, task_t task, void *security,
                                             UInt32 type, OSDictionary *properties,
                                             IOUserClient **handler);
 extern "C" uint64_t mach_absolute_time(void);
+extern "C" uint64_t mach_continuous_time(void);
 extern "C" void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);
+extern "C" void nanoseconds_to_absolutetime(uint64_t nanoseconds, uint64_t *result);
 extern "C" OSObject *opd2515_hid_24a446_vendor_defined_event(
     uint64_t timeStamp, uint32_t usagePage, uint32_t usage,
     uint32_t version, uint8_t *data, uint32_t length, uint32_t options);
@@ -419,6 +428,13 @@ static void install(IORegistryEntry *driver) {
 #endif
 #endif
 }  // namespace edge
+// Split motion HID state read by `s6 sns hid`. driver bits: 1 attached, 2 in-kernel IOHIDEventDriver,
+// 4 sensor elements accepted, 8 ChildVendorMessage accepted (orient), 16 IOHIDEventServiceUserClient opened.
+struct MotionState { uint32_t driver, sent, failed, waiting; int32_t lastRc, lastOrient; };
+static MotionState motionState[opd2515_motion::kKinds];
+static volatile uint32_t motionStampDomain = 0u;   // sns-ts: 0 mach_absolute_time, 1 mach_continuous_time, 2 microseconds
+static volatile uint32_t motionTsSource = 0u;      // sns-ts-source: 0 descriptor native only (default), 1 also edge::install child
+static volatile uint32_t motionReplayRequest = 0u; // incremented by `s6 sns hid replay`
 class NativeHidInput : public IOHIDDevice {
     OSDeclareDefaultStructors(NativeHidInput)
     IOWorkLoop *inputLoop=nullptr;
@@ -429,13 +445,19 @@ class NativeHidInput : public IOHIDDevice {
     // The digitizer is a separate service from the keyboard: backboardd matches digitizers by primary usage page/usage
     // (Digitizer/Touch Screen) and the Built-In flag, which a combined keyboard-first descriptor would not provide.
     bool touchOnly=false;
-    uint8_t sensorKind=0; // 0=none, 1=Accel, 2=Gyro, 3=Orient
+    uint8_t sensorKind=0; // 0=none, 1=Accel, 2=Gyro, 3=Orient (legacy v7 path)
+    uint8_t motionKind=opd2515_motion::kNone; // split motion HID v8 path (sns-hid2=1/2)
     uint8_t lastOrientBits=0;
-    bool isSensor() const {return sensorKind!=0;}
+    int32_t lastCmOrient=-1;
+    uint32_t motionClosing=0;
+    uint64_t motionSentAbs=0;
+    uint32_t motionReplays=0, motionReplaySeen=0;
+    bool isSensor() const {return sensorKind!=0 || motionKind!=0;}
     bool powerKeyOnly=false;
     bool touchRetry=false;
     bool driverLogged=false;
     bool eventDriverFound=false;
+    IOService *cachedDriver=nullptr;
     IOReturn submitReport(IOMemoryDescriptor *report) {
 #if defined(NATIVE_HID_SOURCE_API) && NATIVE_HID_SOURCE_API
         return handleReport(report,kIOHIDReportTypeInput,0);
@@ -570,6 +592,123 @@ class NativeHidInput : public IOHIDDevice {
         return result;
     }
     struct Vec3Sample { int32_t x, y, z; };
+    struct MotionSample { int16_t gx, gy, gz; int32_t orient; };
+    static void motionNotify(void *context,int16_t x,int16_t y,int16_t z,int32_t orient) {
+        NativeHidInput *self=static_cast<NativeHidInput *>(static_cast<OSObject *>(context));
+        if(!self || !self->inputLoop)return;
+        MotionSample s={x,y,z,orient};
+        self->inputLoop->runAction(&NativeHidInput::motionAction,self,&s);
+    }
+    IOReturn motionSubmit(const unsigned char *report,uint32_t length) {
+        IOBufferMemoryDescriptor *buffer=IOBufferMemoryDescriptor::withBytes(report,length,kIODirectionNone);
+        const IOReturn rc=buffer?submitReport(buffer):kIOReturnNoMemory;
+        OSSafeReleaseNULL(buffer);
+        MotionState &state=motionState[motionKind];
+        __atomic_store_n(&state.lastRc,(int32_t)rc,__ATOMIC_RELAXED);
+        if(rc==kIOReturnSuccess)(void)__atomic_add_fetch(&state.sent,1u,__ATOMIC_RELAXED);
+        else if(__atomic_add_fetch(&state.failed,1u,__ATOMIC_RELAXED)<=4u)
+            sm8845_usbcon_printf("[hid-mot] %s report rc=0x%x\r\n",opd2515_motion::kName[motionKind],(unsigned)rc);
+        return rc;
+    }
+    static IOReturn motionAction(OSObject *owner,void *arg,void *,void *,void *) {
+        NativeHidInput *self=OSDynamicCast(NativeHidInput,owner);
+        const MotionSample *s=static_cast<const MotionSample *>(arg);
+        if(!self || !s || !self->motionKind)return kIOReturnBadArgument;
+        if(__atomic_load_n(&self->motionClosing,__ATOMIC_ACQUIRE))return kIOReturnNotReady;
+        MotionState &state=motionState[self->motionKind];
+        if(!self->hasEventDriverCached()) {(void)__atomic_add_fetch(&state.waiting,1u,__ATOMIC_RELAXED);return kIOReturnNotReady;}
+        unsigned char report[opd2515_motion::kOrientReportBytes];
+        if(self->motionKind!=opd2515_motion::kOrient) {
+            opd2515_motion::packVector(self->motionKind,s->gx,s->gy,s->gz,report);
+            return self->motionSubmit(report,opd2515_motion::kVectorReportBytes);
+        }
+        if(!opd2515_motion::orientUsage(s->orient))return kIOReturnSuccess;
+        const uint64_t now=mach_absolute_time();
+        const bool repeat=s->orient==self->lastCmOrient;
+        if(repeat) {
+            const uint32_t request=__atomic_load_n(&motionReplayRequest,__ATOMIC_ACQUIRE);
+            uint64_t period=0;
+            nanoseconds_to_absolutetime((uint64_t)opd2515_motion::kReplayMs*1000000ull,&period);
+            if(request!=self->motionReplaySeen)self->motionReplaySeen=request;
+            else if(self->motionReplays<opd2515_motion::kReplayCount && now-self->motionSentAbs>=period)++self->motionReplays;
+            else return kIOReturnSuccess;
+        }
+        uint64_t stamp=now;
+        const uint32_t domain=__atomic_load_n(&motionStampDomain,__ATOMIC_RELAXED);
+        if(domain==1u)stamp=mach_continuous_time();
+        else if(domain==2u) {absolutetime_to_nanoseconds(now,&stamp);stamp/=1000ull;}
+        if(repeat) {
+            opd2515_motion::packOrient(-1,stamp,report);
+            (void)self->motionSubmit(report,opd2515_motion::kOrientReportBytes);
+        }
+        opd2515_motion::packOrient(s->orient,stamp,report);
+        const IOReturn rc=self->motionSubmit(report,opd2515_motion::kOrientReportBytes);
+        if(rc==kIOReturnSuccess) {
+            if(!repeat)sm8845_usbcon_printf("[hid-mot] orient=%d usage=0x%x stamp=%llu/%u\r\n",s->orient,
+                opd2515_motion::orientUsage(s->orient),(unsigned long long)stamp,domain);
+            self->lastCmOrient=s->orient;self->motionSentAbs=now;__atomic_store_n(&state.lastOrient,s->orient,__ATOMIC_RELAXED);
+        }
+        return rc;
+    }
+    void motionTick() {
+        uint32_t bits=0;const char *name="none";
+        if(hasEventDriverCached()) {
+            const OSMetaClass *meta=cachedDriver->getMetaClass();
+            name=meta?meta->getClassName():"?";
+            bits=1u|(!strcmp(name,"IOHIDEventDriver")?2u:0u);
+            if(OSObject *parsed=cachedDriver->copyProperty(opd2515_motion::kParsedKey[motionKind])) {bits|=4u;parsed->release();}
+            if(motionKind==opd2515_motion::kOrient)
+                if(OSObject *child=cachedDriver->copyProperty("ChildVendorMessage")) {bits|=8u;child->release();}
+            if(OSIterator *it=cachedDriver->getChildIterator(gIOServicePlane)) {
+                while(OSObject *client=it->getNextObject())if(client->metaCast("IOHIDEventServiceUserClient")) {bits|=16u;break;}
+                it->release();
+            }
+        }
+        MotionState &state=motionState[motionKind];
+        if(bits!=__atomic_load_n(&state.driver,__ATOMIC_RELAXED) || !driverLogged) {
+            driverLogged=true;__atomic_store_n(&state.driver,bits,__ATOMIC_RELAXED);
+            sm8845_usbcon_printf("[hid-mot] %s driver=%s bits=0x%x\r\n",opd2515_motion::kName[motionKind],name,bits);
+        }
+    }
+    void dropCachedDriver() {
+        OSSafeReleaseNULL(cachedDriver);
+        eventDriverFound=false;
+    }
+    static bool addEventDriverPersonality(uint32_t vendor,uint32_t product,bool *once) {
+        if(*once)return true;
+        OSDictionary *personality=OSDictionary::withCapacity(8);
+        OSDictionary *match=OSDictionary::withCapacity(2);
+        OSNumber *vid=OSNumber::withNumber(vendor,32);
+        OSNumber *pid=OSNumber::withNumber(product,32);
+        OSNumber *score=OSNumber::withNumber(50000,32);
+        OSString *providerClass=OSString::withCString("IOHIDInterface");
+        OSString *bundle=OSString::withCString("com.apple.iokit.IOHIDFamily");
+        OSString *ioClass=OSString::withCString("IOHIDEventDriver");
+        OSString *category=OSString::withCString(kIODefaultMatchCategoryKey);
+        bool ok=personality && match && vid && pid && score && providerClass && bundle && ioClass && category &&
+            personality->setObject(kIOProviderClassKey,providerClass) &&
+            personality->setObject(kCFBundleIdentifierKey,bundle) &&
+            personality->setObject(kIOClassKey,ioClass) &&
+            personality->setObject(kIOMatchCategoryKey,category) &&
+            personality->setObject(kIOProbeScoreKey,score) &&
+            match->setObject("VendorID",vid) && match->setObject("ProductID",pid) &&
+            personality->setObject(kIOPropertyMatchKey,match);
+        const OSObject *objects[1]={personality};
+        OSArray *array=ok?OSArray::withObjects(objects,1):nullptr;
+        ok=array && gIOCatalogue && gIOCatalogue->addDrivers(array,false);
+        OSSafeReleaseNULL(array);
+        OSSafeReleaseNULL(category);
+        OSSafeReleaseNULL(ioClass);
+        OSSafeReleaseNULL(bundle);
+        OSSafeReleaseNULL(providerClass);
+        OSSafeReleaseNULL(score);
+        OSSafeReleaseNULL(pid);
+        OSSafeReleaseNULL(vid);
+        OSSafeReleaseNULL(match);
+        OSSafeReleaseNULL(personality);
+        if(ok)*once=true;
+        return ok;
+    }
     static void packVec3Report(uint8_t out[13], int32_t x, int32_t y, int32_t z) {
         out[0]=1;
         const int32_t a[3]={x,y,z};
@@ -683,11 +822,21 @@ class NativeHidInput : public IOHIDDevice {
         OSSafeReleaseNULL(pairs);
     }
     bool hasEventDriverCached() {
-        if(!eventDriverFound) {
-            IORegistryEntry *driver=eventDriver(this,4);
+        if(cachedDriver && cachedDriver->isInactive()) {
+            dropCachedDriver();
+            lastCmOrient=-1;
+        }
+        if(!cachedDriver) {
+            IOService *driver=eventDriver(this,4);
+            cachedDriver=driver;
             eventDriverFound=driver!=nullptr;
             if(driver) {
-                if(isSensor()) {
+                lastCmOrient=-1;
+                motionReplays=0;
+                if(motionKind) {
+                    // Default sns-ts-source=0 relies on kOrientDescriptor's inline 0xff15/0x02 child (avoid double timesync).
+                    if(__atomic_load_n(&motionTsSource,__ATOMIC_RELAXED)==1u) edge::install(driver);
+                } else if(isSensor()) {
                     const uint32_t page=(sensorKind==3)?0x0020u:0xff00u;
                     const uint32_t usage=(sensorKind==1)?0x03u:((sensorKind==2)?0x09u:0x8au);
                     stampSensorEntry(this,page,usage);
@@ -696,7 +845,7 @@ class NativeHidInput : public IOHIDDevice {
                     stampSensorEntry(driver,page,usage);
                     edge::install(driver);
                 }
-                if(!driverLogged && (isSensor() || powerKeyOnly)) {
+                if(!driverLogged && !motionKind && (isSensor() || powerKeyOnly)) {
                     driverLogged=true;
                     const OSMetaClass *meta=driver->getMetaClass();
                     const char *cname=meta?meta->getClassName():"?";
@@ -725,22 +874,42 @@ class NativeHidInput : public IOHIDDevice {
         }
         return eventDriverFound;
     }
-    static bool hasEventDriver(IORegistryEntry *parent,unsigned depth) {return eventDriver(parent,depth)!=nullptr;}
-    // The IOHIDEventDriver below this device, if one has attached.
-    static IORegistryEntry *eventDriver(IORegistryEntry *parent,unsigned depth) {
+    static bool hasEventDriver(IORegistryEntry *parent,unsigned depth) {
+        IOService *driver=eventDriver(parent,depth);
+        const bool found=driver!=nullptr;
+        OSSafeReleaseNULL(driver);
+        return found;
+    }
+    // The IOHIDEventDriver below this device, if one has attached. Returned retained.
+    static IOService *eventDriver(IORegistryEntry *parent,unsigned depth) {
         if(!depth)return nullptr;
         OSIterator *it=parent->getChildIterator(gIOServicePlane);if(!it)return nullptr;
-        IORegistryEntry *found=nullptr;
+        IOService *found=nullptr;
         while(OSObject *child=it->getNextObject()) {
             IORegistryEntry *entry=OSDynamicCast(IORegistryEntry,child);
             if(!entry)continue;
-            found=entry->metaCast("IOHIDEventDriver")?entry:eventDriver(entry,depth-1);
+            if(entry->metaCast("IOHIDEventDriver")) {
+                IOService *svc=OSDynamicCast(IOService,entry);
+                if(svc && !svc->isInactive()) {
+                    svc->retain();
+                    found=svc;
+                    break;
+                }
+            }
+            found=eventDriver(entry,depth-1);
             if(found)break;
         }
         it->release();return found;
     }
     static void tick(OSObject *owner,IOTimerEventSource *source) {
         NativeHidInput *self=OSDynamicCast(NativeHidInput,owner);if(!self)return;
+        if(self->motionKind) {
+            if(!__atomic_load_n(&self->motionClosing,__ATOMIC_ACQUIRE)) {
+                self->motionTick();
+                source->setTimeoutMS(5000);
+            }
+            return;
+        }
         if(self->isSensor()){
             (void)self->hasEventDriverCached();
             source->setTimeoutMS(5000);
@@ -789,16 +958,28 @@ class NativeHidInput : public IOHIDDevice {
 public:
     void setTouchOnly() {touchOnly=true;}
     void setSensorKind(uint8_t kind) {sensorKind=kind;}
+    void setMotion(uint8_t kind) {motionKind=kind;}
     void setPowerKeyOnly() {powerKeyOnly=true;}
     void replayOrientation() {
         if(inputLoop)inputLoop->runAction(&NativeHidInput::replayAction,this);
     }
     IOWorkLoop *getWorkLoop() const override {return inputLoop;}
+    OSNumber *newVendorIDNumber() const override {
+        if(motionKind)return OSNumber::withNumber(opd2515_motion::kVendorId,32);
+        if(powerKeyOnly)return OSNumber::withNumber(0x22d9u,32);
+        return nullptr;
+    }
+    OSNumber *newProductIDNumber() const override {
+        if(motionKind)return OSNumber::withNumber(opd2515_motion::kProductId[motionKind],32);
+        if(powerKeyOnly)return OSNumber::withNumber(0x2515u,32);
+        return nullptr;
+    }
     OSString *newTransportString() const override {
         if(powerKeyOnly)return OSString::withCString("SPMI");
         return OSString::withCString(isSensor()?"ADSP":touchOnly?"SPI":"Virtual");
     }
     OSString *newProductString() const override {
+        if(motionKind)return OSString::withCString(opd2515_motion::kName[motionKind]);
         if(powerKeyOnly)return OSString::withCString("Native Consumer Power/Volume Keys");
         if(sensorKind==1)return OSString::withCString("Opd2515 Accelerometer");
         if(sensorKind==2)return OSString::withCString("Opd2515 Gyroscope");
@@ -809,6 +990,24 @@ public:
         if(!out)return kIOReturnBadArgument;
         if(powerKeyOnly) {
             *out=IOBufferMemoryDescriptor::withBytes(powerKeyDescriptor,sizeof(powerKeyDescriptor),kIODirectionNone);
+            return *out?kIOReturnSuccess:kIOReturnNoMemory;
+        }
+        if(motionKind) {
+            size_t length=0;const unsigned char *bytes=opd2515_motion::descriptor(motionKind,&length);
+            unsigned mode=0;
+            PE_parse_boot_argn("sns-hid2",&mode,sizeof(mode));
+            if(bytes && mode==2u) {
+                static constexpr unsigned char prefix[]={
+                    0x05,0x01,0x09,0x06,0xa1,0x01,0x85,0x01,0x75,0x08,0x95,0x01,0x81,0x03,0xc0
+                };
+                unsigned char prefixed[sizeof(prefix)+128u];
+                if(length>sizeof(prefixed)-sizeof(prefix))return kIOReturnBadArgument;
+                memcpy(prefixed,prefix,sizeof(prefix));
+                memcpy(prefixed+sizeof(prefix),bytes,length);
+                *out=IOBufferMemoryDescriptor::withBytes(prefixed,sizeof(prefix)+length,kIODirectionNone);
+            } else {
+                *out=bytes?IOBufferMemoryDescriptor::withBytes(bytes,length,kIODirectionNone):nullptr;
+            }
             return *out?kIOReturnSuccess:kIOReturnNoMemory;
         }
         if(sensorKind==1){
@@ -878,16 +1077,20 @@ public:
     bool start(IOService *provider) override {
         inputLoop=IOWorkLoop::workLoop();if(!inputLoop)return false;
         // Request the normal generic HID event personality for this owned
-        // keyboard. This is a matching property, not a client entitlement.
-        if(!setProperty("HIDDefaultBehavior",true))return false;
+        // keyboard. Split motion devices match the event driver by interface VID/PID.
+        if(!motionKind && !setProperty("HIDDefaultBehavior",true))return false;
         if(powerKeyOnly) {
             // Dedicated Consumer Control (0x0C/0x01) service matching in-kernel
-            // IOHIDEventDriver (IOProbeScore = 50000) so physical Power/Volume
-            // single-press wake/lock works without DriverKit swallowing it.
+            // IOHIDEventDriver (IOProbeScore = 50000, VID/PID 0x22d9:0x2515) so physical
+            // Power/Volume single-press wake/lock works without DriverKit swallowing it.
             if(!setProperty("Built-In",true) ||
                !setProperty("PrimaryUsagePage",(unsigned long long)0x0c,32) ||
                !setProperty("PrimaryUsage",(unsigned long long)0x01,32) ||
-               !setProperty("IOProbeScore",(unsigned long long)50000,32)) return false;
+               !setProperty("IOProbeScore",(unsigned long long)50000,32) ||
+               !setProperty("VendorID",(unsigned long long)0x22d9,32) ||
+               !setProperty("ProductID",(unsigned long long)0x2515,32)) return false;
+            static bool powerPersonalityAdded=false;
+            if(!addEventDriverPersonality(0x22d9u,0x2515u,&powerPersonalityAdded))return false;
             if(!IOHIDDevice::start(provider))return false;
             timer=IOTimerEventSource::timerEventSource(this,tick);
             if(timer && inputLoop->addEventSource(timer)==kIOReturnSuccess) {
@@ -901,7 +1104,23 @@ public:
         unsigned touch=0, split=0;
         PE_parse_boot_argn("touch-split",&split,sizeof(split));
         touchEnabled=!isSensor() && !touchOnly && split!=1 && PE_parse_boot_argn("touch-hid",&touch,sizeof(touch)) && touch==1;
-        if(isSensor()) {
+        if(motionKind) {
+            static bool sMotionPersAdded[opd2515_motion::kKinds]={};
+            __atomic_store_n(&motionState[motionKind].lastOrient,-1,__ATOMIC_RELAXED);
+            unsigned domain=0, tsSrc=0;
+            if(motionKind==opd2515_motion::kOrient) {
+                if(PE_parse_boot_argn("sns-ts",&domain,sizeof(domain)) && domain<=2u)
+                    __atomic_store_n(&motionStampDomain,domain,__ATOMIC_RELAXED);
+                if(PE_parse_boot_argn("sns-ts-source",&tsSrc,sizeof(tsSrc)) && tsSrc<=1u)
+                    __atomic_store_n(&motionTsSource,tsSrc,__ATOMIC_RELAXED);
+            }
+            const uint32_t page=(motionKind==opd2515_motion::kOrient)?0x0020u:0xff00u;
+            const uint32_t usage=(motionKind==opd2515_motion::kAccel)?0x03u:((motionKind==opd2515_motion::kGyro)?0x09u:0x8au);
+            stampSensorEntry(this,page,usage);
+            if(!setProperty("ReportInterval",(unsigned long long)100000,32))return false;
+            setProperty("LocationID",static_cast<unsigned long long>(0x51534800u+motionKind),32);
+            if(!addEventDriverPersonality(opd2515_motion::kVendorId,opd2515_motion::kProductId[motionKind],&sMotionPersAdded[motionKind]))return false;
+        } else if(isSensor()) {
             const unsigned long long page=(sensorKind==3)?0x0020ULL:0xff00ULL;
             const unsigned long long usage=(sensorKind==1)?0x03ULL:((sensorKind==2)?0x09ULL:0x8aULL);
             setProperty("Built-In",true);
@@ -943,7 +1162,15 @@ public:
             if(&native_touch_set_sink)native_touch_set_sink(&NativeHidInput::touchNotify,this);
         }
         if(!touchOnly && !isSensor() && !powerKeyOnly && &native_buttons_set_sink)native_buttons_set_sink(&NativeHidInput::buttonsNotify,this);
-        if(sensorKind==1)opd2515_accel32_set_sink(&NativeHidInput::accel32Notify,this);
+        if(motionKind) {
+            __atomic_store_n(&motionClosing,0u,__ATOMIC_RELEASE);
+            if(!&native_motion_set_sink || !native_motion_set_sink(motionKind,&NativeHidInput::motionNotify,static_cast<OSObject *>(this))) {
+                inputLoop->removeEventSource(timer);
+                OSSafeReleaseNULL(timer);
+                IOHIDDevice::stop(provider);
+                return false;
+            }
+        } else if(sensorKind==1)opd2515_accel32_set_sink(&NativeHidInput::accel32Notify,this);
         else if(sensorKind==2)opd2515_gyro32_set_sink(&NativeHidInput::gyro32Notify,this);
         else if(sensorKind==3){
             __atomic_store_n(&gOrientHidDev,this,__ATOMIC_RELEASE);
@@ -953,16 +1180,22 @@ public:
         if(!isSensor())native_hid_input_observed(2,0);
         timer->setTimeoutMS(isSensor()?5000:1000);return true;
     }
+    static IOReturn motionBarrier(OSObject *,void *,void *,void *,void *) {return kIOReturnSuccess;}
     void stop(IOService *provider) override {
         if(powerKeyOnly) {
             if(&native_buttons_set_sink)native_buttons_set_sink(nullptr,this);
             if(timer){timer->cancelTimeout();inputLoop->removeEventSource(timer);OSSafeReleaseNULL(timer);}
+            dropCachedDriver();
             IOHIDDevice::stop(provider);
             return;
         }
         if((touchOnly||touchEnabled) && &native_touch_set_sink)native_touch_set_sink(nullptr,nullptr);
         if(!touchOnly && !isSensor() && !powerKeyOnly && &native_buttons_set_sink)native_buttons_set_sink(nullptr,this);
-        if(sensorKind==1)opd2515_accel32_set_sink(nullptr,nullptr);
+        if(motionKind) {
+            __atomic_store_n(&motionClosing,1u,__ATOMIC_RELEASE);
+            if(&native_motion_set_sink)native_motion_set_sink(motionKind,nullptr,static_cast<OSObject *>(this));
+            if(inputLoop)inputLoop->runAction(motionBarrier,this);
+        } else if(sensorKind==1)opd2515_accel32_set_sink(nullptr,nullptr);
         else if(sensorKind==2)opd2515_gyro32_set_sink(nullptr,nullptr);
         else if(sensorKind==3){
             opd2515_orient_set_sink(nullptr,nullptr);
@@ -970,9 +1203,10 @@ public:
             (void)__atomic_compare_exchange_n(&gOrientHidDev,&expected,nullptr,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED);
         }
         if(timer){timer->cancelTimeout();inputLoop->removeEventSource(timer);OSSafeReleaseNULL(timer);}
+        dropCachedDriver();
         IOHIDDevice::stop(provider);
     }
-    void free() override {OSSafeReleaseNULL(inputLoop);IOHIDDevice::free();}
+    void free() override {dropCachedDriver();OSSafeReleaseNULL(inputLoop);IOHIDDevice::free();}
 };
 OSDefineMetaClassAndStructors(NativeHidInput,IOHIDDevice)
 extern "C" int opd2515_hid_orientation_last(uint8_t reply[9]) {
@@ -990,4 +1224,27 @@ extern "C" IOService *native_hid_input_allocate(void) {return new NativeHidInput
 extern "C" IOService *native_hid_touch_allocate(void) {NativeHidInput *device=new NativeHidInput;if(device)device->setTouchOnly();return device;}
 extern "C" IOService *native_hid_sensor_kind_allocate(unsigned kind) {NativeHidInput *device=new NativeHidInput;if(device)device->setSensorKind(static_cast<uint8_t>(kind));return device;}
 extern "C" IOService *native_hid_sensor_allocate(void) {return native_hid_sensor_kind_allocate(1u);}
+extern "C" IOService *native_hid_motion_allocate(unsigned kind) {
+    if(kind==opd2515_motion::kNone || kind>=opd2515_motion::kKinds)return nullptr;
+    NativeHidInput *device=new NativeHidInput;if(device)device->setMotion((uint8_t)kind);return device;
+}
+extern "C" void native_hid_motion_command(const char *arg) {
+    if(arg && !strncmp(arg,"ts ",3) && arg[3]>='0' && arg[3]<='2' && !arg[4])
+        __atomic_store_n(&motionStampDomain,(uint32_t)(arg[3]-'0'),__ATOMIC_RELAXED);
+    else if(arg && !strcmp(arg,"replay"))
+        __atomic_fetch_add(&motionReplayRequest,1u,__ATOMIC_ACQ_REL);
+    for(unsigned kind=opd2515_motion::kAccel;kind<opd2515_motion::kKinds;++kind) {
+        const MotionState &state=motionState[kind];
+        sm8845_usbcon_printf("[hid-mot] %s bits=0x%x sent=%u fail=%u nodrv=%u rc=0x%x orient=%d ts=%u src=%u\r\n",
+            opd2515_motion::kName[kind],
+            __atomic_load_n(&state.driver,__ATOMIC_RELAXED),
+            __atomic_load_n(&state.sent,__ATOMIC_RELAXED),
+            __atomic_load_n(&state.failed,__ATOMIC_RELAXED),
+            __atomic_load_n(&state.waiting,__ATOMIC_RELAXED),
+            (unsigned)__atomic_load_n(&state.lastRc,__ATOMIC_RELAXED),
+            __atomic_load_n(&state.lastOrient,__ATOMIC_RELAXED),
+            __atomic_load_n(&motionStampDomain,__ATOMIC_RELAXED),
+            __atomic_load_n(&motionTsSource,__ATOMIC_RELAXED));
+    }
+}
 extern "C" IOService *native_hid_power_key_allocate(void) {NativeHidInput *device=new NativeHidInput;if(device)device->setPowerKeyOnly();return device;}

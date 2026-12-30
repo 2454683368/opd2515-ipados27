@@ -1941,6 +1941,10 @@ AGXDeviceUserClient::usbconDump(void)
 	    (unsigned long long)bhSync, (unsigned long long)bhDef, (unsigned long long)bhRet,
 	    (unsigned long long)bhPend, (unsigned long long)bhRearm, (unsigned long long)bhFail);
 	IOLockLock(agx_clients_lock);
+	static char idleBuf[256];
+	size_t idleUsed = 0;
+	uint32_t idleCount = 0;
+	idleBuf[0] = '\0';
 	for (AGXDeviceUserClient * c = agx_clients; c != NULL; c = c->link_) {
 		total++;
 		if (!IOLockTryLock(c->lock_)) {
@@ -1965,6 +1969,15 @@ AGXDeviceUserClient::usbconDump(void)
 		absolutetime_to_nanoseconds(c->cleanMax_, &cleanMaxNs);
 		IOLockUnlock(c->lock_);
 		if (subs == 0 && waits == 0) {
+			idleCount++;
+			if (idleUsed + 1 < sizeof(idleBuf)) {
+				int w = snprintf(idleBuf + idleUsed, sizeof(idleBuf) - idleUsed, "%s%s(%d)",
+				    idleUsed ? " " : "", c->name_, c->pid_);
+				if (w > 0) {
+					size_t adv = (size_t)w;
+					idleUsed += (adv < sizeof(idleBuf) - idleUsed) ? adv : (sizeof(idleBuf) - idleUsed - 1);
+				}
+			}
 			continue;
 		}
 		sm8845_usbcon_printf(
@@ -1978,6 +1991,9 @@ AGXDeviceUserClient::usbconDump(void)
 		    invw, waits,
 		    (unsigned long long)(waits ? (waitNs / 1000ull) / waits : 0ull),
 		    longw, msubs, mskips, (unsigned long long)mckb);
+	}
+	if (idleCount > 0) {
+		sm8845_usbcon_printf("[agx] idle-clients(%u): %s\r\n", idleCount, idleBuf);
 	}
 	IOLockUnlock(agx_clients_lock);
 	opd2515_agx_cpulock(-1);

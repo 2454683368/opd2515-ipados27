@@ -100,7 +100,7 @@ char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 uefi-watchd
     " dpu-hw-vblank=1 opd-dispidle=1 opd-quiet=1 opd-gpu-restart=1"
     " bluetooth=1 audio=5 vt-paravirt=1 opd-stage7=2 opd-fastchg=61"
     " ios-auth-compat=1 ios-store-compat=1 music-bridge=1 unixnu-fp-pager=1"
-    " jetsam-min-mb=512 thid_should_crash=0 m2v-honest-samples=0"
+    " jetsam-min-mb=512 thid_should_crash=0 m2v-honest-samples=0 sns-hid2=1 icon-sw-ci=1"
     " vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd,absd,appleaccountd,accountsd,Preferences,cdpd,cloudd,apsd,identityservicesd,mobileactivationd,familycircled,passd,ind,Setup,PurpleBuddy,AppStore,appstored,itunesstored,itunescloudd,storekitd,amsaccountsd,amsengagementd,jetpackassetd,promotedcontentd,adprivacyd,appstorecomponentsd,clipserviced,managedappdistributiond,Music,musicd,Weather,weatherd,WeatherWidget,bluetoothd,BlueTool,sharingd,rapportd,wifip2pd"
 #endif
     ;
